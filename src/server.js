@@ -1,13 +1,13 @@
 import 'express-async-errors';
 import express from 'express';
 import path from 'path';
+import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { 
   getDb, 
   initSchema, 
   seedDefaultCompany, 
-  insertJournalEntry, 
   getCompanyDetails, 
   updateCompanyDetails
 } from './postgres-db.js';
@@ -22,7 +22,7 @@ import {
   revokeSession,
   sessionCookie
 } from './auth.js';
-import { getRows, getRow, query } from './postgres-db.js';
+import { getRows, getRow, query, withTransaction } from './postgres-db.js';
 
 dotenv.config();
 
@@ -409,57 +409,117 @@ export function createApp(customDb) {
       });
     }
 
-    // 4. Enregistrement en partie double dans une transaction
-    const entryId = `entry-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-    const today = new Date().toISOString().split('T')[0];
-
-    const lines = [
-      {
-        account_code: result.compte_debit,
-        debit_amount: result.montant,
-        credit_amount: 0,
-        label: result.libelle
-      },
-      {
-        account_code: result.compte_credit,
-        debit_amount: 0,
-        credit_amount: result.montant,
-        label: result.libelle
-      }
-    ];
-
+    // L'analyse produit un brouillon persistant ; aucune écriture n'est postée avant validation humaine.
+    const draftId = randomUUID();
+    const proposalDate = new Date().toISOString().slice(0, 10);
     try {
-      await insertJournalEntry(db, {
-        id: entryId,
-        company_id: req.auth.company_id,
-        entry_date: today,
-        description: result.libelle,
-        type: result.type,
-        montant: result.montant,
-        source: result.source,
-        confidence: result.confiance,
-        status: 'posted',
-        lines,
-        message_raw: trimmedMessage
-      });
-
+      await query(db, `INSERT INTO pending_journal_entries
+        (id, company_id, message_raw, proposal_json) VALUES (?, ?, ?, ?)`,
+      [draftId, req.auth.company_id, trimmedMessage, JSON.stringify({
+        ...result, entry_date: proposalDate
+      })]);
       return res.json({
         success: true,
-        entry_id: entryId,
-        type: result.type,
-        montant: result.montant,
-        compte_debit: result.compte_debit,
-        compte_credit: result.compte_credit,
-        confiance: result.confiance,
-        libelle: result.libelle,
-        source: result.source
+        requires_approval: true,
+        draft_id: draftId,
+        proposal: { ...result, entry_date: proposalDate },
+        entry_date: proposalDate
       });
     } catch (err) {
-      console.error('Erreur insertion écriture :', err);
+      console.error('Erreur création brouillon :', err);
       return res.status(500).json({
-        error: `Erreur interne lors de l'enregistrement : ${err.message}`
+        error: 'Impossible de préparer la proposition comptable.'
       });
     }
+  });
+
+  // Plan de comptes de l'entreprise connectée, utilisé pour la revue humaine.
+  app.get('/api/accounts', async (req, res) => {
+    const accounts = await getRows(db, `SELECT code, label, type FROM accounts
+      WHERE company_id = ? ORDER BY code`, [req.auth.company_id]);
+    res.json({ accounts });
+  });
+
+  app.get('/api/drafts/pending', async (req, res) => {
+    const drafts = await getRows(db, `SELECT id, message_raw, proposal_json, created_at
+      FROM pending_journal_entries WHERE company_id = ? AND status = 'pending'
+      ORDER BY created_at DESC`, [req.auth.company_id]);
+    res.json({ drafts: drafts.map(draft => ({
+      id: draft.id,
+      message: draft.message_raw,
+      proposal: JSON.parse(draft.proposal_json),
+      created_at: draft.created_at
+    })) });
+  });
+
+  app.post('/api/drafts/:draftId/approve', async (req, res) => {
+    const body = req.body || {};
+    const amount = Number(body.amount);
+    const debitCode = String(body.debit_code || '').trim();
+    const creditCode = String(body.credit_code || '').trim();
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
+    const entryDate = body.entry_date;
+    const { error: dateError } = reportPeriod({ start: entryDate, end: entryDate });
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000_000) {
+      return res.status(400).json({ error: 'Le montant doit être positif et inférieur ou égal à 1 000 milliards.' });
+    }
+    if (!debitCode || !creditCode || debitCode === creditCode) {
+      return res.status(400).json({ error: 'Choisissez deux comptes différents pour le débit et le crédit.' });
+    }
+    if (dateError) return res.status(400).json({ error: dateError });
+    if (!description || description.length > 250) {
+      return res.status(400).json({ error: 'Le libellé est obligatoire et limité à 250 caractères.' });
+    }
+
+    try {
+      const committed = await withTransaction(db, async tx => {
+        const draft = await getRow(tx, `SELECT id, message_raw, proposal_json FROM pending_journal_entries
+          WHERE id = ? AND company_id = ? AND status = 'pending' FOR UPDATE`,
+        [req.params.draftId, req.auth.company_id]);
+        if (!draft) return null;
+        const accounts = await getRows(tx, `SELECT code FROM accounts
+          WHERE company_id = ? AND code IN (?, ?)`, [req.auth.company_id, debitCode, creditCode]);
+        if (accounts.length !== 2) throw new Error('Un des comptes sélectionnés ne fait pas partie de votre plan comptable.');
+
+        const proposal = JSON.parse(draft.proposal_json);
+        const entryId = `entry-${randomUUID()}`;
+        const lines = [
+          { account_code: debitCode, debit_amount: amount, credit_amount: 0, label: description },
+          { account_code: creditCode, debit_amount: 0, credit_amount: amount, label: description }
+        ];
+        await query(tx, `INSERT INTO journal_entries
+          (id, company_id, entry_date, description, type, montant, source, confidence, status)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'posted')`,
+        [entryId, req.auth.company_id, entryDate, description, proposal.type, amount, proposal.source, proposal.confiance]);
+        for (const line of lines) {
+          await query(tx, `INSERT INTO journal_lines
+            (entry_id, account_code, debit_amount, credit_amount, label) VALUES (?, ?, ?, ?, ?)`,
+          [entryId, line.account_code, line.debit_amount, line.credit_amount, line.label]);
+        }
+        await query(tx, `INSERT INTO conversations (company_id, message_raw, response_json)
+          VALUES (?, ?, ?)`, [req.auth.company_id, draft.message_raw, JSON.stringify({
+          ...proposal, montant: amount, compte_debit: debitCode, compte_credit: creditCode,
+          libelle: description, entry_date: entryDate, human_approved: true, entry_id: entryId
+        })]);
+        await query(tx, `UPDATE pending_journal_entries
+          SET status = 'approved', journal_entry_id = ?, resolved_at = NOW()
+          WHERE id = ? AND company_id = ?`, [entryId, draft.id, req.auth.company_id]);
+        return { entryId, proposal };
+      });
+      if (!committed) return res.status(404).json({ error: 'Proposition introuvable ou déjà traitée.' });
+      return res.json({ success: true, entry_id: committed.entryId, message: 'Écriture validée et enregistrée.' });
+    } catch (error) {
+      console.error('Erreur validation brouillon :', error);
+      return res.status(400).json({ error: error.message || 'Impossible de valider cette proposition.' });
+    }
+  });
+
+  app.post('/api/drafts/:draftId/reject', async (req, res) => {
+    const result = await query(db, `UPDATE pending_journal_entries
+      SET status = 'rejected', resolved_at = NOW()
+      WHERE id = ? AND company_id = ? AND status = 'pending'`, [req.params.draftId, req.auth.company_id]);
+    if (!result.rowCount) return res.status(404).json({ error: 'Proposition introuvable ou déjà traitée.' });
+    return res.json({ success: true, message: 'Proposition rejetée.' });
   });
 
   // GET /api/entries?limit=&offset=

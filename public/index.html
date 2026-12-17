@@ -1652,7 +1652,7 @@
             required
           />
           <button type="submit" class="btn" id="btn-submit">
-            <span>Enregistrer l'écriture</span>
+            <span>Analyser et proposer</span>
             <span>➔</span>
           </button>
         </form>
@@ -1662,6 +1662,12 @@
         <!-- BOÎTE RÉSULTAT AVEC DIAGRAMME DE FLUX PARTIE DOUBLE -->
         <div id="result-box" class="result-box"></div>
       </div>
+
+      <section id="pending-review-section" class="simulator-card" style="display:none; margin-top:1rem;">
+        <div class="simulator-title"><span>Validation comptable requise</span><span id="pending-review-count" class="badge badge-warning"></span></div>
+        <p class="simulator-desc">Aucune écriture ne sera ajoutée au journal avant votre approbation. Vérifiez le sens de l’opération, les comptes, le montant et la date.</p>
+        <div id="pending-review-list" style="display:grid; gap:1rem;"></div>
+      </section>
 
       <!-- DERNIÈRES ÉCRITURES ENREGISTRÉES -->
       <section class="dashboard-activity" aria-labelledby="dashboard-activity-title">
@@ -2113,6 +2119,7 @@
       renderTestMessages();
       loadDashboard();
       loadCompanyForm();
+      loadPendingDrafts();
     }
 
     async function logout() {
@@ -2142,6 +2149,7 @@
         else if (result.company?.name) document.getElementById('header-company-subtitle').textContent = result.company.name;
         await loadDashboard();
         await loadCompanyForm();
+        await loadPendingDrafts();
       } catch (error) {
         errorBox.textContent = error.message;
       } finally {
@@ -2546,7 +2554,7 @@
       if (!text) return;
 
       submitBtn.disabled = true;
-      submitBtn.innerHTML = '<span>Traitement...</span>';
+      submitBtn.innerHTML = '<span>Analyse en cours...</span>';
       resultBox.style.display = 'none';
 
       try {
@@ -2558,7 +2566,12 @@
 
         const data = await res.json();
 
-        if (res.ok && data.success) {
+        if (res.ok && data.success && data.requires_approval) {
+          input.value = '';
+          resultBox.className = 'result-box success';
+          resultBox.textContent = 'Proposition créée. Vérifiez-la ci-dessous avant toute comptabilisation.';
+          await loadPendingDrafts();
+        } else if (res.ok && data.success) {
           resultBox.className = 'result-box success';
           const isRules = data.source === 'deterministic-rules';
 
@@ -2622,9 +2635,86 @@
         resultBox.innerHTML = `<div style="color:var(--danger); font-weight:700;">Erreur réseau : ${escapeHtml(err.message)}</div>`;
       } finally {
         submitBtn.disabled = false;
-        submitBtn.innerHTML = '<span>Enregistrer l\'écriture</span><span>➔</span>';
+        submitBtn.innerHTML = '<span>Analyser et proposer</span><span>➔</span>';
         resultBox.style.display = 'block';
       }
+    }
+
+    async function loadPendingDrafts() {
+      const section = document.getElementById('pending-review-section');
+      const list = document.getElementById('pending-review-list');
+      try {
+        const [draftResponse, accountResponse] = await Promise.all([
+          fetch('/api/drafts/pending', { cache: 'no-store' }),
+          fetch('/api/accounts', { cache: 'no-store' })
+        ]);
+        if (!draftResponse.ok || !accountResponse.ok) throw new Error('Propositions en attente indisponibles.');
+        const [{ drafts }, { accounts }] = await Promise.all([draftResponse.json(), accountResponse.json()]);
+        document.getElementById('pending-review-count').textContent = `${drafts.length} en attente`;
+        section.style.display = drafts.length ? 'block' : 'none';
+        list.innerHTML = drafts.map(draft => renderDraftReview(draft, accounts)).join('');
+      } catch (error) {
+        section.style.display = 'none';
+        console.error('Chargement des propositions comptables impossible :', error);
+      }
+    }
+
+    function renderDraftReview(draft, accounts) {
+      const proposal = draft.proposal;
+      const sourceLabel = proposal.source === 'deterministic-rules' ? 'Règles déterministes' : 'Analyse IA — à vérifier';
+      const accountOptions = (selected) => accounts.map(account =>
+        `<option value="${escapeHtml(account.code)}" ${account.code === selected ? 'selected' : ''}>${escapeHtml(account.code)} — ${escapeHtml(account.label)}</option>`
+      ).join('');
+      return `<article class="table-container" style="padding:1rem; border:1px solid var(--border);">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:.5rem;">
+          <strong>Opération à vérifier : ${escapeHtml(draft.message)}</strong>
+          <span class="badge ${proposal.source === 'deterministic-rules' ? 'badge-success' : 'badge-warning'}">${sourceLabel} · ${Math.round((Number(proposal.confiance) || 0) * 100)} %</span>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:.8rem; margin-top:1rem;">
+          <div class="form-group"><label for="draft-amount-${draft.id}">Montant FCFA</label><input class="form-control" type="number" min="1" step="1" id="draft-amount-${draft.id}" value="${Number(proposal.montant)}" required></div>
+          <div class="form-group"><label for="draft-date-${draft.id}">Date comptable</label><input class="form-control" type="date" id="draft-date-${draft.id}" value="${escapeHtml(proposal.entry_date || new Date().toISOString().slice(0, 10))}" required></div>
+          <div class="form-group"><label for="draft-type-${draft.id}">Nature proposée</label><input class="form-control" id="draft-type-${draft.id}" value="${escapeHtml(proposal.type)}" readonly></div>
+          <div class="form-group"><label for="draft-debit-${draft.id}">Compte débité</label><select class="form-control" id="draft-debit-${draft.id}">${accountOptions(proposal.compte_debit)}</select></div>
+          <div class="form-group"><label for="draft-credit-${draft.id}">Compte crédité</label><select class="form-control" id="draft-credit-${draft.id}">${accountOptions(proposal.compte_credit)}</select></div>
+          <div class="form-group"><label for="draft-label-${draft.id}">Libellé</label><input class="form-control" id="draft-label-${draft.id}" maxlength="250" value="${escapeHtml(proposal.libelle)}" required></div>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:.65rem; margin-top:1rem;">
+          <button type="button" class="btn btn-secondary" onclick="rejectDraft('${draft.id}')">Rejeter</button>
+          <button type="button" class="btn" onclick="approveDraft('${draft.id}')">Valider et comptabiliser</button>
+        </div>
+      </article>`;
+    }
+
+    async function approveDraft(draftId) {
+      const payload = {
+        amount: document.getElementById(`draft-amount-${draftId}`).value,
+        entry_date: document.getElementById(`draft-date-${draftId}`).value,
+        debit_code: document.getElementById(`draft-debit-${draftId}`).value,
+        credit_code: document.getElementById(`draft-credit-${draftId}`).value,
+        description: document.getElementById(`draft-label-${draftId}`).value
+      };
+      try {
+        const response = await fetch(`/api/drafts/${draftId}/approve`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Validation impossible.');
+        showToast('Écriture validée et comptabilisée.');
+        await loadPendingDrafts();
+        await loadDashboard();
+        await loadEntries();
+        if (document.getElementById('tab-reports').classList.contains('active')) await loadReports();
+      } catch (error) { showToast(error.message, 'error'); }
+    }
+
+    async function rejectDraft(draftId) {
+      try {
+        const response = await fetch(`/api/drafts/${draftId}/reject`, { method: 'POST' });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Rejet impossible.');
+        await loadPendingDrafts();
+        showToast('Proposition rejetée.', 'error');
+      } catch (error) { showToast(error.message, 'error'); }
     }
 
     // ==========================================

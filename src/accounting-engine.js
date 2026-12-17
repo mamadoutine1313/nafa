@@ -501,8 +501,12 @@ export class AccountingEngine {
       };
     }
 
-    // Électricité & Énergie prépayée (WOYOFAL, Senelec) → 60532
-    if (/\b(woyofal|electricite|senelec|facture d electricite|compteur woyofal)\b/.test(norm)) {
+    // Senelec est aussi un nom de client/fournisseur : une mention électrique précise
+    // est requise, pas seulement le nom ou le mot générique « facture ».
+    const senelecElectricityContext = /\bsenelec\b/.test(norm) &&
+      /\b(electricite|woyofal|compteur|recharge|prepayee|energie)\b/.test(norm);
+    // Électricité & énergie prépayée (WOYOFAL, facture ou compteur Senelec) → 60532
+    if (/\b(woyofal|electricite|facture d electricite|compteur woyofal)\b/.test(norm) || senelecElectricityContext) {
       return {
         matched: true,
         type: 'charge',
