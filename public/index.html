@@ -1509,17 +1509,7 @@
             <p id="banner-company-details">🇸🇳 Sénégal • Devise : FCFA • Dirigeant : Ibrahima Sow</p>
           </div>
         </div>
-        <div class="company-banner-actions">
-          <button class="btn btn-primary" type="button" onclick="document.getElementById('message-input').scrollIntoView({behavior:'smooth',block:'center'}); document.getElementById('message-input').focus()">
-            Nouvelle écriture <span aria-hidden="true">→</span>
-          </button>
-          <button class="btn btn-secondary" onclick="switchTab('company')" style="font-size:0.85rem; padding:0.5rem 1rem;">
-            ⚙️ Modifier Entreprise & TVA
-          </button>
-          <button class="btn btn-secondary" onclick="loadDashboard()" style="font-size:0.85rem; padding:0.5rem 0.85rem;" title="Actualiser le tableau de bord">
-            🔄 Actualiser
-          </button>
-        </div>
+    
       </section>
 
       <section class="dashboard-overview" aria-labelledby="dashboard-overview-title">
@@ -2455,11 +2445,17 @@
           // Carte Régime TVA
           const tvaStatusElem = document.getElementById('kpi-tva-status');
           const tvaSubElem = document.getElementById('kpi-tva-sub');
+
           if (tvaStatusElem && stats.company) {
             if (stats.company.regime_tva === 'assujetti') {
-              tvaStatusElem.textContent = `Assujetti (${stats.company.tva_rate || 18}%)`;
+
+            const res = await fetch('/api/reports/vat');
+            const vat = await res.json();
+              document.getElementById('vat-live-net').textContent = formatFCFA(vat.net_vat);
+
+              tvaStatusElem.textContent = formatFCFA(vat.net_vat);
               tvaStatusElem.style.color = 'var(--accent)';
-              tvaSubElem.textContent = 'TVA collectée sur ventes & déductible';
+              tvaSubElem.textContent = 'Solde net de la TVA';
             } else {
               tvaStatusElem.textContent = 'Franchise (0%)';
               tvaStatusElem.style.color = 'var(--success)';
