@@ -121,6 +121,7 @@ export function createApp(customDb) {
   });
   app.get('/conditions-utilisation.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/conditions-utilisation.html')));
   app.get('/politique-confidentialite.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/politique-confidentialite.html')));
+  app.get('/confirmation-compte.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/confirmation-compte.html')));
 
   // GET /api/health
   app.get('/api/health', (req, res) => {
@@ -133,9 +134,28 @@ export function createApp(customDb) {
 
   app.get('/api/auth/verify-email', async (req, res) => {
     const verified = await verifyEmailToken(db, req.query.token);
-    if (!verified) return res.status(400).send('Lien invalide ou expiré. Demandez un nouveau lien de validation.');
-    return res.send('Adresse e-mail confirmée. Votre essai gratuit de 30 jours est activé. Vous pouvez maintenant vous connecter à NAFA.');
+    if (!verified) return res.redirect(303, '/confirmation-compte.html?status=invalid');
+    return res.redirect(303, '/confirmation-compte.html?status=success');
   });
+
+  async function sendVerificationEmail(email, verificationUrl) {
+    if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) return { ok: false, status: 0, reason: 'configuration_missing' };
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: process.env.EMAIL_FROM, to: [email], subject: 'Confirmez votre adresse e-mail NAFA',
+          html: `<p>Bonjour,</p><p>Confirmez votre adresse pour activer votre essai gratuit NAFA de 30 jours.</p><p><a href="${verificationUrl}">Confirmer mon adresse e-mail</a></p><p>Ce lien expire dans 24 heures.</p>` })
+      });
+      if (response.ok) return { ok: true, status: response.status };
+      const body = await response.json().catch(() => ({}));
+      const providerError = body?.name || body?.error?.name || 'ResendError';
+      console.error('Resend rejected verification email:', { status: response.status, error: providerError });
+      return { ok: false, status: response.status, reason: providerError };
+    } catch (error) {
+      console.error('Resend verification request failed:', error.message);
+      return { ok: false, status: 0, reason: 'network_error' };
+    }
+  }
 
   app.post('/api/auth/register', rateLimiter, async (req, res) => {
     try {
@@ -146,19 +166,20 @@ export function createApp(customDb) {
       const token = await createVerificationToken(db, account.userId);
       const baseUrl = (process.env.APP_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
       const verificationUrl = `${baseUrl}/api/auth/verify-email?token=${encodeURIComponent(token)}`;
-      if (process.env.RESEND_API_KEY && process.env.EMAIL_FROM) {
-        const sent = await fetch('https://api.resend.com/emails', {
-          method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ from: process.env.EMAIL_FROM, to: [account.email], subject: 'Confirmez votre adresse e-mail NAFA',
-            html: `<p>Bonjour,</p><p>Confirmez votre adresse pour activer votre essai gratuit NAFA de 30 jours.</p><p><a href="${verificationUrl}">Confirmer mon adresse e-mail</a></p><p>Ce lien expire dans 24 heures.</p>` })
+      const emailResult = await sendVerificationEmail(account.email, verificationUrl);
+      const localFallback = process.env.NODE_ENV !== 'production' && !emailResult.ok;
+      if (!emailResult.ok && !localFallback) {
+        return res.status(emailResult.status === 0 ? 503 : 502).json({
+          error: 'Le compte a été créé, mais Resend n’a pas accepté l’e-mail de validation. Vérifiez le domaine expéditeur dans Resend, puis utilisez « Renvoyer le lien ».'
         });
-        if (!sent.ok) throw new Error('Le service d’e-mail n’a pas accepté le message. Vérifiez la configuration Resend.');
       }
       return res.status(201).json({
-        message: 'Compte créé. Consultez votre boîte e-mail pour activer l’essai gratuit de 30 jours.',
+        message: localFallback
+          ? 'Compte créé. Resend a refusé l’e-mail; utilisez le lien local ci-dessous pour valider votre adresse.'
+          : 'Compte créé. Consultez votre boîte e-mail pour activer l’essai gratuit de 30 jours.',
         user: { id: account.userId, email: account.email, name: account.name },
         company: { id: account.companyId, name: account.companyName },
-        ...(process.env.NODE_ENV !== 'production' && !process.env.RESEND_API_KEY ? { developmentVerificationUrl: verificationUrl } : {})
+        ...(localFallback ? { developmentVerificationUrl: verificationUrl } : {})
       });
     } catch (err) {
       if (err.message?.startsWith('Adresse e-mail') || err.message?.startsWith('Le mot de passe') ||
@@ -168,6 +189,22 @@ export function createApp(customDb) {
       console.error('Erreur création compte :', err);
       return res.status(500).json({ error: 'Impossible de créer le compte.' });
     }
+  });
+
+  app.post('/api/auth/resend-verification', rateLimiter, async (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const genericResponse = { message: 'Si ce compte existe et attend une validation, un nouveau lien sera envoyé.' };
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return res.status(202).json(genericResponse);
+    const user = await getRow(db, 'SELECT id, email FROM users WHERE email=? AND email_verified=FALSE', [email]);
+    if (!user) return res.status(202).json(genericResponse);
+    await query(db, 'UPDATE email_verification_tokens SET consumed_at=NOW() WHERE user_id=? AND consumed_at IS NULL', [user.id]);
+    const token = await createVerificationToken(db, user.id);
+    const baseUrl = (process.env.APP_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    const verificationUrl = `${baseUrl}/api/auth/verify-email?token=${encodeURIComponent(token)}`;
+    const emailResult = await sendVerificationEmail(user.email, verificationUrl);
+    if (!emailResult.ok && process.env.NODE_ENV === 'production') return res.status(202).json(genericResponse);
+    return res.status(202).json({ ...genericResponse,
+      ...(process.env.NODE_ENV !== 'production' ? { developmentVerificationUrl: verificationUrl } : {}) });
   });
 
   app.post('/api/auth/login', rateLimiter, async (req, res) => {
@@ -188,7 +225,7 @@ export function createApp(customDb) {
   });
 
   app.use('/api', async (req, res, next) => {
-    if (req.path === '/health' || req.path === '/auth/login' || req.path === '/auth/register' || req.path === '/auth/verify-email') return next();
+    if (req.path === '/health' || req.path === '/auth/login' || req.path === '/auth/register' || req.path === '/auth/resend-verification' || req.path === '/auth/verify-email') return next();
     const session = await findSession(db, getSessionToken(req));
     if (!session) return res.status(401).json({ error: 'Authentification requise.' });
     req.auth = session;
