@@ -52,9 +52,11 @@ export async function findSession(db, token) {
   if (!token) return null;
   return await getRow(db, `
     SELECT u.id AS user_id, u.email, u.name, u.role, u.company_id,
-           c.name AS company_name, s.expires_at
+           c.name AS company_name, s.expires_at, cs.status AS subscription_status,
+           cs.trial_ends_at, cs.current_period_end
     FROM auth_sessions s JOIN users u ON u.id = s.user_id
     JOIN companies c ON c.id = u.company_id
+    LEFT JOIN company_subscriptions cs ON cs.company_id = c.id
     WHERE s.token_hash = ? AND s.expires_at > ?
   `, [tokenHash(token), new Date().toISOString()]);
 }
@@ -63,7 +65,7 @@ export async function revokeSession(db, token) {
   if (token) await query(db, 'DELETE FROM auth_sessions WHERE token_hash = ?', [tokenHash(token)]);
 }
 
-export async function registerAccount(db, { email, password, name, companyName }) {
+export async function registerAccount(db, { email, password, name, companyName, acceptTerms }) {
   const normalizedEmail = normalizeEmail(email);
   const cleanName = typeof name === 'string' ? name.trim() : '';
   const cleanCompany = typeof companyName === 'string' ? companyName.trim() : '';
@@ -76,6 +78,7 @@ export async function registerAccount(db, { email, password, name, companyName }
   if (!cleanName || cleanName.length > 120 || !cleanCompany || cleanCompany.length > 160) {
     throw new Error('Le nom du responsable et celui de l’entreprise sont obligatoires.');
   }
+  if (acceptTerms !== true && acceptTerms !== 'true') throw new Error('Vous devez accepter les conditions et la politique de confidentialité.');
 
   const companyId = `company-${randomBytes(16).toString('hex')}`;
   const userId = `user-${randomBytes(16).toString('hex')}`;
@@ -85,9 +88,11 @@ export async function registerAccount(db, { email, password, name, companyName }
       await query(tx, 'INSERT INTO companies (id, name, country, regime_tva) VALUES (?, ?, ?, ?)',
         [companyId, cleanCompany, 'Sénégal', 'non-assujetti']);
       await query(tx, `INSERT INTO users
-        (id, company_id, whatsapp_number, name, role, email, password_hash)
-        VALUES (?, ?, ?, ?, 'owner', ?, ?)`,
+        (id, company_id, whatsapp_number, name, role, email, password_hash, email_verified, terms_accepted_at, terms_version)
+        VALUES (?, ?, ?, ?, 'owner', ?, ?, FALSE, NOW(), '2026-12')`,
       [userId, companyId, '', cleanName, normalizedEmail, passwordHash]);
+      await query(tx, `INSERT INTO company_subscriptions (company_id, plan_code, status)
+        VALUES (?, 'essai', 'pending_verification')`, [companyId]);
       for (const account of SYSCOHADA_ACCOUNTS) {
         await query(tx, `INSERT INTO accounts (company_id, code, label, class, type)
           VALUES (?, ?, ?, ?, ?)`,
@@ -101,17 +106,41 @@ export async function registerAccount(db, { email, password, name, companyName }
   return { userId, companyId, companyName: cleanCompany, email: normalizedEmail, name: cleanName };
 }
 
+export async function createVerificationToken(db, userId) {
+  const token = randomBytes(32).toString('base64url');
+  await query(db, `INSERT INTO email_verification_tokens (token_hash, user_id, expires_at)
+    VALUES (?, ?, ?)`, [tokenHash(token), userId, new Date(Date.now() + 86400000).toISOString()]);
+  return token;
+}
+
+export async function verifyEmailToken(db, token) {
+  if (typeof token !== 'string' || token.length < 30 || token.length > 200) return null;
+  return withTransaction(db, async tx => {
+    const record = await getRow(tx, `SELECT u.id, u.company_id, u.email FROM email_verification_tokens t
+      JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.consumed_at IS NULL AND t.expires_at>NOW()
+      FOR UPDATE OF t`, [tokenHash(token)]);
+    if (!record) return null;
+    await query(tx, 'UPDATE email_verification_tokens SET consumed_at=NOW() WHERE token_hash=?', [tokenHash(token)]);
+    await query(tx, 'UPDATE users SET email_verified=TRUE WHERE id=?', [record.id]);
+    await query(tx, `UPDATE company_subscriptions SET status='trialing', trial_started_at=NOW(),
+      trial_ends_at=NOW()+INTERVAL '30 days', current_period_end=NOW()+INTERVAL '30 days', updated_at=NOW()
+      WHERE company_id=? AND status='pending_verification'`, [record.company_id]);
+    return record;
+  });
+}
+
 export async function authenticateAccount(db, { email, password }) {
   const normalizedEmail = normalizeEmail(email);
   if (typeof password !== 'string' || password.length > 128) return null;
   const user = await getRow(db, `
-    SELECT u.id, u.email, u.name, u.role, u.company_id, u.password_hash,
+    SELECT u.id, u.email, u.name, u.role, u.company_id, u.password_hash, u.email_verified,
            c.name AS company_name
     FROM users u JOIN companies c ON c.id = u.company_id WHERE u.email = ?
   `, [normalizedEmail]);
   const valid = user ? verifyPassword(password, user.password_hash)
     : verifyPassword(password, DUMMY_PASSWORD_HASH);
   if (!user || !valid) return null;
+  if (!user.email_verified) return { unverified: true, email: user.email };
   return {
     userId: user.id, companyId: user.company_id, companyName: user.company_name,
     email: user.email, name: user.name, role: user.role

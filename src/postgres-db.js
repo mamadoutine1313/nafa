@@ -68,6 +68,46 @@ export async function initSchema(db) {
       whatsapp_number TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
       role TEXT NOT NULL, email TEXT, password_hash TEXT
     );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT;
+    CREATE TABLE IF NOT EXISTS email_verification_tokens (
+      token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS company_subscriptions (
+      company_id TEXT PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
+      plan_code TEXT NOT NULL DEFAULT 'essai',
+      status TEXT NOT NULL CHECK (status IN ('pending_verification','trialing','active','cancel_at_period_end','canceled','expired','suspended')),
+      trial_started_at TIMESTAMPTZ, trial_ends_at TIMESTAMPTZ,
+      current_period_end TIMESTAMPTZ, canceled_at TIMESTAMPTZ,
+      suspended_at TIMESTAMPTZ, status_before_suspension TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE company_subscriptions ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+    ALTER TABLE company_subscriptions ADD COLUMN IF NOT EXISTS status_before_suspension TEXT;
+    ALTER TABLE company_subscriptions DROP CONSTRAINT IF EXISTS company_subscriptions_status_check;
+    ALTER TABLE company_subscriptions ADD CONSTRAINT company_subscriptions_status_check
+      CHECK (status IN ('pending_verification','trialing','active','cancel_at_period_end','canceled','expired','suspended'));
+    CREATE TABLE IF NOT EXISTS commercial_payment_orders (
+      id TEXT PRIMARY KEY, company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      plan_code TEXT NOT NULL CHECK (plan_code IN ('mensuel','annuel')),
+      amount_fcfa INTEGER NOT NULL CHECK (amount_fcfa IN (5000,50000)),
+      provider TEXT NOT NULL DEFAULT 'wave', provider_token TEXT UNIQUE,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','completed','canceled','failed','refunded')),
+      refunded_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), completed_at TIMESTAMPTZ
+    );
+    ALTER TABLE commercial_payment_orders ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ;
+    ALTER TABLE commercial_payment_orders DROP CONSTRAINT IF EXISTS commercial_payment_orders_status_check;
+    ALTER TABLE commercial_payment_orders ADD CONSTRAINT commercial_payment_orders_status_check
+      CHECK (status IN ('pending','completed','canceled','failed','refunded'));
+    CREATE TABLE IF NOT EXISTS platform_audit_log (
+      id TEXT PRIMARY KEY, actor_email TEXT NOT NULL, company_id TEXT REFERENCES companies(id) ON DELETE SET NULL,
+      action TEXT NOT NULL, details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
     CREATE TABLE IF NOT EXISTS auth_sessions (
       token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

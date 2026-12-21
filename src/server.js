@@ -15,12 +15,14 @@ import { AccountingEngine } from './accounting-engine.js';
 import { processWithAiFallback } from './ai-fallback.js';
 import {
   authenticateAccount,
+  createVerificationToken,
   createSession,
   findSession,
   getSessionToken,
   registerAccount,
   revokeSession,
-  sessionCookie
+  sessionCookie,
+  verifyEmailToken
 } from './auth.js';
 import { getRows, getRow, query, withTransaction } from './postgres-db.js';
 
@@ -117,6 +119,8 @@ export function createApp(customDb) {
     const indexPath = path.resolve(__dirname, '../public/index.html');
     res.sendFile(indexPath, { dotfiles: 'allow' });
   });
+  app.get('/conditions-utilisation.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/conditions-utilisation.html')));
+  app.get('/politique-confidentialite.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/politique-confidentialite.html')));
 
   // GET /api/health
   app.get('/api/health', (req, res) => {
@@ -127,18 +131,38 @@ export function createApp(customDb) {
     });
   });
 
+  app.get('/api/auth/verify-email', async (req, res) => {
+    const verified = await verifyEmailToken(db, req.query.token);
+    if (!verified) return res.status(400).send('Lien invalide ou expiré. Demandez un nouveau lien de validation.');
+    return res.send('Adresse e-mail confirmée. Votre essai gratuit de 30 jours est activé. Vous pouvez maintenant vous connecter à NAFA.');
+  });
+
   app.post('/api/auth/register', rateLimiter, async (req, res) => {
     try {
+      if (process.env.NODE_ENV === 'production' && (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM)) {
+        return res.status(503).json({ error: 'La validation e-mail n’est pas configurée. Contactez l’administrateur.' });
+      }
       const account = await registerAccount(db, req.body || {});
-      const session = await createSession(db, account.userId);
-      res.setHeader('Set-Cookie', sessionCookie(session.token));
+      const token = await createVerificationToken(db, account.userId);
+      const baseUrl = (process.env.APP_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+      const verificationUrl = `${baseUrl}/api/auth/verify-email?token=${encodeURIComponent(token)}`;
+      if (process.env.RESEND_API_KEY && process.env.EMAIL_FROM) {
+        const sent = await fetch('https://api.resend.com/emails', {
+          method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: process.env.EMAIL_FROM, to: [account.email], subject: 'Confirmez votre adresse e-mail NAFA',
+            html: `<p>Bonjour,</p><p>Confirmez votre adresse pour activer votre essai gratuit NAFA de 30 jours.</p><p><a href="${verificationUrl}">Confirmer mon adresse e-mail</a></p><p>Ce lien expire dans 24 heures.</p>` })
+        });
+        if (!sent.ok) throw new Error('Le service d’e-mail n’a pas accepté le message. Vérifiez la configuration Resend.');
+      }
       return res.status(201).json({
-        user: { id: account.userId, email: account.email, name: account.name, role: 'owner' },
-        company: { id: account.companyId, name: account.companyName }
+        message: 'Compte créé. Consultez votre boîte e-mail pour activer l’essai gratuit de 30 jours.',
+        user: { id: account.userId, email: account.email, name: account.name },
+        company: { id: account.companyId, name: account.companyName },
+        ...(process.env.NODE_ENV !== 'production' && !process.env.RESEND_API_KEY ? { developmentVerificationUrl: verificationUrl } : {})
       });
     } catch (err) {
       if (err.message?.startsWith('Adresse e-mail') || err.message?.startsWith('Le mot de passe') ||
-          err.message?.startsWith('Le nom du responsable') || err.message?.startsWith('Impossible de créer')) {
+          err.message?.startsWith('Le nom du responsable') || err.message?.startsWith('Vous devez accepter') || err.message?.startsWith('Impossible de créer')) {
         return res.status(400).json({ error: err.message });
       }
       console.error('Erreur création compte :', err);
@@ -149,6 +173,7 @@ export function createApp(customDb) {
   app.post('/api/auth/login', rateLimiter, async (req, res) => {
     const account = await authenticateAccount(db, req.body || {});
     if (!account) return res.status(401).json({ error: 'E-mail ou mot de passe incorrect.' });
+    if (account.unverified) return res.status(403).json({ error: 'Confirmez votre adresse e-mail avant de vous connecter.' });
     const session = await createSession(db, account.userId);
     res.setHeader('Set-Cookie', sessionCookie(session.token));
     return res.json({
@@ -163,10 +188,16 @@ export function createApp(customDb) {
   });
 
   app.use('/api', async (req, res, next) => {
-    if (req.path === '/health' || req.path === '/auth/login' || req.path === '/auth/register') return next();
+    if (req.path === '/health' || req.path === '/auth/login' || req.path === '/auth/register' || req.path === '/auth/verify-email') return next();
     const session = await findSession(db, getSessionToken(req));
     if (!session) return res.status(401).json({ error: 'Authentification requise.' });
     req.auth = session;
+    const periodEnd = session.current_period_end || session.trial_ends_at;
+    const expired = ['pending_verification', 'canceled', 'expired', 'suspended'].includes(session.subscription_status) ||
+      (['trialing', 'cancel_at_period_end'].includes(session.subscription_status) && periodEnd && new Date(periodEnd) <= new Date());
+    if (expired && !req.path.startsWith('/commercial/') && !req.path.startsWith('/platform/') && !['/auth/me', '/auth/logout'].includes(req.path)) {
+      return res.status(402).json({ error: 'Votre période d’essai ou d’abonnement est terminée.', code: 'SUBSCRIPTION_REQUIRED' });
+    }
     return next();
   });
 
@@ -175,6 +206,185 @@ export function createApp(customDb) {
       user: { id: req.auth.user_id, email: req.auth.email, name: req.auth.name, role: req.auth.role },
       company: { id: req.auth.company_id, name: req.auth.company_name }
     });
+  });
+
+  app.get('/api/commercial/subscription', async (req, res) => {
+    const subscription = await getRow(db, `SELECT plan_code, status, trial_started_at, trial_ends_at,
+      current_period_end, canceled_at FROM company_subscriptions WHERE company_id=?`, [req.auth.company_id]);
+    return res.json({ subscription, platformOwner: Boolean(process.env.PLATFORM_OWNER_EMAIL &&
+      req.auth.email?.toLowerCase() === process.env.PLATFORM_OWNER_EMAIL.trim().toLowerCase()) });
+  });
+
+  const commercialPlans = {
+    mensuel: { label: 'NAFA Mensuel', amount: 5000, days: 30 },
+    annuel: { label: 'NAFA Annuel', amount: 50000, days: 365 }
+  };
+
+  app.post('/api/commercial/checkout', rateLimiter, async (req, res) => {
+    const plan = commercialPlans[req.body?.plan];
+    if (!plan) return res.status(400).json({ error: 'Formule inconnue.' });
+    const waveKey = process.env.WAVE_API_KEY;
+    if (!waveKey) return res.status(503).json({ error: 'Le paiement Wave Business n’est pas encore configuré. Contactez NAFA.' });
+    const baseUrl = (process.env.APP_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    if (!baseUrl.startsWith('https://')) return res.status(503).json({ error: 'APP_BASE_URL doit être une adresse HTTPS publique pour Wave Checkout.' });
+    const localOrderId = randomUUID();
+    try {
+      const response = await fetch('https://api.wave.com/v1/checkout/sessions', {
+        method: 'POST', headers: { Authorization: `Bearer ${waveKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: String(plan.amount), currency: 'XOF', client_reference: localOrderId,
+          success_url: `${baseUrl}/?payment=wave-return&order_id=${encodeURIComponent(localOrderId)}`,
+          error_url: `${baseUrl}/?payment=wave-error&order_id=${encodeURIComponent(localOrderId)}` })
+      });
+      const data = await response.json();
+      const checkoutUrl = typeof data.wave_launch_url === 'string' ? new URL(data.wave_launch_url) : null;
+      if (!response.ok || !data.id || checkoutUrl?.hostname !== 'pay.wave.com' || checkoutUrl.protocol !== 'https:') {
+        console.error('Wave Checkout rejected:', response.status, data);
+        return res.status(502).json({ error: 'Wave Business n’a pas pu créer le paiement. Réessayez dans quelques instants.' });
+      }
+      await query(db, `INSERT INTO commercial_payment_orders (id, company_id, plan_code, amount_fcfa, provider, provider_token)
+        VALUES (?, ?, ?, ?, 'wave', ?)`, [localOrderId, req.auth.company_id, req.body.plan, plan.amount, data.id]);
+      return res.json({ checkoutUrl: checkoutUrl.toString(), plan: req.body.plan, amount: plan.amount, orderId: localOrderId });
+    } catch (error) {
+      console.error('Wave Checkout error:', error.message);
+      return res.status(502).json({ error: 'Service de paiement temporairement indisponible.' });
+    }
+  });
+
+  app.post('/api/commercial/confirm-payment', async (req, res) => {
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId : '';
+    if (!orderId || orderId.length > 80) return res.status(400).json({ error: 'Référence de paiement invalide.' });
+    const order = await getRow(db, `SELECT id, plan_code, amount_fcfa, status FROM commercial_payment_orders
+      WHERE id=? AND company_id=? AND provider='wave'`, [orderId, req.auth.company_id]);
+    if (!order) return res.status(404).json({ error: 'Paiement introuvable pour cette entreprise.' });
+    if (order.status === 'completed') return res.json({ status: 'completed', message: 'Abonnement déjà activé.' });
+    try {
+      const response = await fetch(`https://api.wave.com/v1/checkout/sessions/${encodeURIComponent(order.provider_token)}`, {
+        headers: { Authorization: `Bearer ${process.env.WAVE_API_KEY}` }
+      });
+      const data = await response.json();
+      if (!response.ok) return res.status(502).json({ error: 'Impossible de vérifier ce paiement auprès de Wave Business.' });
+      if (data.client_reference !== order.id) return res.status(409).json({ error: 'La référence confirmée ne correspond pas à la commande.' });
+      if (data.payment_status !== 'succeeded' || data.checkout_status !== 'complete') {
+        const canceled = data.payment_status === 'cancelled' || data.checkout_status === 'expired';
+        if (canceled) await query(db, `UPDATE commercial_payment_orders SET status='canceled' WHERE id=? AND company_id=?`, [order.id, req.auth.company_id]);
+        return res.json({ status: canceled ? 'canceled' : 'pending', message: canceled ? 'Paiement annulé ou expiré.' : 'Paiement en attente de confirmation.' });
+      }
+      if (Number(data.amount) !== Number(order.amount_fcfa) || data.currency !== 'XOF') return res.status(409).json({ error: 'Le montant confirmé ne correspond pas à la formule.' });
+      await withTransaction(db, async tx => {
+        const locked = await getRow(tx, `SELECT status FROM commercial_payment_orders WHERE id=? AND company_id=? FOR UPDATE`, [order.id, req.auth.company_id]);
+        if (!locked || locked.status === 'completed') return;
+        await query(tx, `UPDATE commercial_payment_orders SET status='completed', completed_at=NOW() WHERE id=?`, [order.id]);
+        const days = order.plan_code === 'annuel' ? 365 : 30;
+        await query(tx, `INSERT INTO company_subscriptions (company_id, plan_code, status, current_period_end, canceled_at)
+          VALUES (?, ?, 'active', NOW()+(? * INTERVAL '1 day'), NULL)
+          ON CONFLICT (company_id) DO UPDATE SET plan_code=EXCLUDED.plan_code, status='active',
+          trial_started_at=COALESCE(company_subscriptions.trial_started_at, NOW()),
+          current_period_end=NOW()+(? * INTERVAL '1 day'), canceled_at=NULL, updated_at=NOW()`,
+        [req.auth.company_id, order.plan_code, days, days]);
+      });
+      return res.json({ status: 'completed', message: 'Paiement confirmé. Votre abonnement est actif.' });
+    } catch (error) {
+      console.error('Wave payment verification error:', error.message);
+      return res.status(502).json({ error: 'Service de paiement temporairement indisponible.' });
+    }
+  });
+
+  app.get('/api/commercial/pending-payment', async (req, res) => {
+    const order = await getRow(db, `SELECT id FROM commercial_payment_orders WHERE company_id=? AND provider='wave'
+      AND status='pending' ORDER BY created_at DESC LIMIT 1`, [req.auth.company_id]);
+    return res.json({ orderId: order?.id || null });
+  });
+
+  app.post('/api/commercial/cancel', async (req, res) => {
+    const subscription = await getRow(db, 'SELECT status, current_period_end, trial_ends_at FROM company_subscriptions WHERE company_id=?', [req.auth.company_id]);
+    if (!subscription || !['trialing', 'active'].includes(subscription.status)) {
+      return res.status(409).json({ error: 'Aucun abonnement actif ne peut être résilié.' });
+    }
+    const end = subscription.current_period_end || subscription.trial_ends_at;
+    await query(db, `UPDATE company_subscriptions SET status='cancel_at_period_end',
+      current_period_end=COALESCE(current_period_end, trial_ends_at), canceled_at=NOW(), updated_at=NOW()
+      WHERE company_id=?`, [req.auth.company_id]);
+    return res.json({ message: 'Résiliation programmée à la fin de la période en cours.', endsAt: end });
+  });
+
+  const isPlatformOwner = req => Boolean(process.env.PLATFORM_OWNER_EMAIL && req.auth.email?.trim().toLowerCase() === process.env.PLATFORM_OWNER_EMAIL.trim().toLowerCase());
+  const auditPlatformAction = (actorEmail, companyId, action, details = {}) => query(db,
+    `INSERT INTO platform_audit_log (id, actor_email, company_id, action, details_json) VALUES (?, ?, ?, ?, ?::jsonb)`,
+    [randomUUID(), actorEmail, companyId, action, JSON.stringify(details)]);
+
+  app.get('/api/platform/overview', async (req, res) => {
+    if (!isPlatformOwner(req)) {
+      return res.status(403).json({ error: 'Accès réservé au propriétaire de la plateforme.' });
+    }
+    const metrics = await getRow(db, `SELECT
+      (SELECT COUNT(*)::int FROM companies) AS companies,
+      (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='trialing' AND trial_ends_at>NOW()) AS trials,
+      (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='active') AS active,
+      (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='cancel_at_period_end') AS canceling,
+      (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='pending_verification') AS pending_verification,
+      (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='suspended') AS suspended,
+      (SELECT COUNT(*)::int FROM commercial_payment_orders WHERE status='completed') AS paid_orders,
+      (SELECT COALESCE(SUM(amount_fcfa),0)::bigint FROM commercial_payment_orders WHERE status IN ('completed','refunded')) AS gross_revenue,
+      (SELECT COUNT(*)::int FROM commercial_payment_orders WHERE status='refunded') AS refunded_orders,
+      (SELECT COALESCE(SUM(amount_fcfa),0)::bigint FROM commercial_payment_orders WHERE status='refunded') AS refunded_amount`);
+    const companies = await getRows(db, `SELECT c.id, c.name, c.created_at, u.email, cs.plan_code, cs.status,
+      cs.trial_ends_at, cs.current_period_end FROM companies c
+      LEFT JOIN users u ON u.company_id=c.id AND u.role='owner'
+      LEFT JOIN company_subscriptions cs ON cs.company_id=c.id ORDER BY c.created_at DESC LIMIT 200`);
+    const payments = await getRows(db, `SELECT po.id, po.company_id, c.name AS company_name, u.email,
+      po.plan_code, po.amount_fcfa, po.provider, po.status, po.created_at, po.completed_at, po.refunded_at
+      FROM commercial_payment_orders po JOIN companies c ON c.id=po.company_id
+      LEFT JOIN users u ON u.company_id=c.id AND u.role='owner'
+      ORDER BY po.created_at DESC LIMIT 200`);
+    return res.json({ metrics, companies, payments });
+  });
+
+  app.post('/api/platform/companies/:companyId/subscription', async (req, res) => {
+    if (!isPlatformOwner(req)) return res.status(403).json({ error: 'Accès réservé au propriétaire de la plateforme.' });
+    const { companyId } = req.params;
+    const action = req.body?.action;
+    if (!['suspend', 'reactivate'].includes(action)) return res.status(400).json({ error: 'Action inconnue.' });
+    const subscription = await getRow(db, `SELECT status, status_before_suspension, trial_ends_at, current_period_end
+      FROM company_subscriptions WHERE company_id=?`, [companyId]);
+    if (!subscription) return res.status(404).json({ error: 'Abonnement introuvable.' });
+    if (action === 'suspend') {
+      if (subscription.status === 'suspended') return res.json({ status: 'suspended', message: 'Entreprise déjà suspendue.' });
+      await query(db, `UPDATE company_subscriptions SET status_before_suspension=status, status='suspended', suspended_at=NOW(), updated_at=NOW() WHERE company_id=?`, [companyId]);
+    } else {
+      if (subscription.status !== 'suspended') return res.status(409).json({ error: 'Cette entreprise n’est pas suspendue.' });
+      const end = subscription.current_period_end || subscription.trial_ends_at;
+      const restored = end && new Date(end) <= new Date() ? 'expired' : (subscription.status_before_suspension || 'expired');
+      await query(db, `UPDATE company_subscriptions SET status=?, status_before_suspension=NULL, suspended_at=NULL, updated_at=NOW() WHERE company_id=?`, [restored, companyId]);
+    }
+    await auditPlatformAction(req.auth.email, companyId, `subscription.${action}`);
+    return res.json({ message: action === 'suspend' ? 'Accès de l’entreprise suspendu.' : 'Accès de l’entreprise rétabli.' });
+  });
+
+  app.post('/api/platform/payments/:paymentId/refund', async (req, res) => {
+    if (!isPlatformOwner(req)) return res.status(403).json({ error: 'Accès réservé au propriétaire de la plateforme.' });
+    const order = await getRow(db, `SELECT id, company_id, provider, provider_token, status, amount_fcfa FROM commercial_payment_orders WHERE id=?`, [req.params.paymentId]);
+    if (!order) return res.status(404).json({ error: 'Paiement introuvable.' });
+    if (order.provider !== 'wave') return res.status(409).json({ error: 'Remboursement API disponible uniquement pour Wave.' });
+    if (order.status === 'refunded') return res.json({ status: 'refunded', message: 'Paiement déjà remboursé.' });
+    if (order.status !== 'completed') return res.status(409).json({ error: 'Seul un paiement confirmé peut être remboursé.' });
+    if (!process.env.WAVE_API_KEY || !order.provider_token) return res.status(503).json({ error: 'La configuration Wave Business est incomplète.' });
+    try {
+      const response = await fetch(`https://api.wave.com/v1/checkout/sessions/${encodeURIComponent(order.provider_token)}/refund`, { method: 'POST', headers: { Authorization: `Bearer ${process.env.WAVE_API_KEY}` } });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        console.error('Wave refund rejected:', response.status, data);
+        return res.status(502).json({ error: 'Wave n’a pas confirmé le remboursement. Vérifiez le portail marchand avant de réessayer.' });
+      }
+      await withTransaction(db, async tx => {
+        const locked = await getRow(tx, `SELECT status FROM commercial_payment_orders WHERE id=? FOR UPDATE`, [order.id]);
+        if (locked?.status === 'completed') await query(tx, `UPDATE commercial_payment_orders SET status='refunded', refunded_at=NOW() WHERE id=?`, [order.id]);
+      });
+      await auditPlatformAction(req.auth.email, order.company_id, 'payment.refund', { paymentId: order.id, amountFcfa: order.amount_fcfa, provider: 'wave' });
+      return res.json({ status: 'refunded', message: 'Remboursement demandé et confirmé par Wave. Vérifiez l’accès de l’entreprise séparément.' });
+    } catch (error) {
+      console.error('Wave refund error:', error.message);
+      return res.status(502).json({ error: 'Service Wave temporairement indisponible.' });
+    }
   });
 
   // GET /api/company - Informations de l'entreprise et gérant
