@@ -3451,6 +3451,7 @@
 
     function renderTestMessages(messages = TEST_MESSAGES) {
       const container = document.getElementById('test-messages-container');
+      if (!container) return;
       if (!messages || messages.length === 0) {
         container.innerHTML = '<div style="color:var(--text-muted); padding:2rem;">Aucun message trouvé pour ce filtre.</div>';
         return;
@@ -3467,7 +3468,9 @@
     }
 
     function filterTestMessages() {
-      const q = document.getElementById('filter-messages-input').value.toLowerCase().trim();
+      const input = document.getElementById('filter-messages-input');
+      if (!input) return;
+      const q = input.value.toLowerCase().trim();
       if (!q) {
         renderTestMessages(TEST_MESSAGES);
         return;
@@ -3497,7 +3500,12 @@
 
     // Initialisation au chargement de la page
     window.addEventListener('DOMContentLoaded', () => {
-      initializeAuthentication().catch(() => showAuthentication());
+      initializeAuthentication().catch((error) => {
+        console.error('Erreur lors de l’initialisation de la session :', error);
+        if (!document.body.classList.contains('authenticated')) {
+          showAuthentication();
+        }
+      });
     });
   </script>
 </body>
