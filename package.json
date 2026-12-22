@@ -6,10 +6,8 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "reset": "node src/reset-db.js",
     "init-db": "node src/init-db.js",
     "migrate:sqlite": "node src/migrate-sqlite-to-postgres.js",
-    "seed": "node src/seed-data.js",
     "test": "node --test tests/accounting-engine.test.js tests/api.test.js test_nlp_eval.js",
     "test:nlp": "node --test test_nlp_eval.js"
   },

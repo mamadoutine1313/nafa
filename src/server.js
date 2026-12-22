@@ -7,7 +7,6 @@ import dotenv from 'dotenv';
 import { 
   getDb, 
   initSchema, 
-  seedDefaultCompany, 
   getCompanyDetails, 
   updateCompanyDetails
 } from './postgres-db.js';
@@ -56,7 +55,7 @@ export function createApp(customDb) {
   const engine = new AccountingEngine();
 
   // S'assurer que le schéma et l'entreprise démo existent
-  const databaseReady = initSchema(db).then(() => seedDefaultCompany(db));
+  const databaseReady = initSchema(db);
 
   // Parsing JSON pour les requêtes POST
   // Keep API payloads small; transaction descriptions are short by design.

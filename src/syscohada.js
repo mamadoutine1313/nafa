@@ -1,4 +1,3 @@
-export const DEMO_COMPANY_ID = 'demo-senegal';
 
 export const SYSCOHADA_ACCOUNTS = [
   // Classe 1 - Ressources durables (Passif)

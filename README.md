@@ -59,15 +59,11 @@ Sans clé IA, le moteur déterministe reste disponible. Les modèles peuvent êt
 
 ```powershell
 npm start                 # Démarrer le serveur web
-npm run init-db            # Créer le schéma et les comptes de base
-npm run seed               # Charger les écritures de démonstration
+npm run init-db            # Créer ou mettre à jour le schéma PostgreSQL
 npm test                   # Lancer les tests unitaires et API
 npm run test:nlp           # Lancer les tests NLP
 npm run migrate:sqlite     # Importer une ancienne base SQLite vers PostgreSQL
-npm run reset              # Supprimer les écritures de l’entreprise de démonstration
 ```
-
-`npm run reset` supprime des données : ne l’exécutez qu’en connaissance de cause. `npm run seed` et `npm run reset` ciblent l’entreprise de démonstration historique `demo-senegal`, distincte des entreprises créées depuis l’écran d’inscription. La commande de migration SQLite ne modifie pas le fichier SQLite source et refuse de fusionner dans une base PostgreSQL contenant déjà des données métier.
 
 Pour arrêter PostgreSQL sans supprimer ses données :
 

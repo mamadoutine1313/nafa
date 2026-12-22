@@ -1,7 +1,7 @@
 import pg from 'pg';
 import dotenv from 'dotenv';
-import { SYSCOHADA_ACCOUNTS, DEMO_COMPANY_ID } from './syscohada.js';
-export { SYSCOHADA_ACCOUNTS, DEMO_COMPANY_ID };
+import { SYSCOHADA_ACCOUNTS } from './syscohada.js';
+export { SYSCOHADA_ACCOUNTS };
 
 dotenv.config();
 const { Pool } = pg;
@@ -154,7 +154,7 @@ export async function initSchema(db) {
   `);
 }
 
-export async function getCompanyDetails(db, companyId = DEMO_COMPANY_ID) {
+export async function getCompanyDetails(db, companyId) {
   const company = await getRow(db, 'SELECT * FROM companies WHERE id = ?', [companyId]);
   if (!company) return null;
   const user = await getRow(db,
@@ -170,7 +170,7 @@ export async function getCompanyDetails(db, companyId = DEMO_COMPANY_ID) {
   };
 }
 
-export async function updateCompanyDetails(db, companyId = DEMO_COMPANY_ID, data = {}) {
+export async function updateCompanyDetails(db, companyId, data = {}) {
   const {
     name, country, regime_tva, tva_rate, currency = 'FCFA', ninea = '', phone = '',
     address = '', legal_form = 'SARL', activity = '', owner_name = '', owner_whatsapp = ''
@@ -200,23 +200,9 @@ export async function updateCompanyDetails(db, companyId = DEMO_COMPANY_ID, data
   return getCompanyDetails(db, companyId);
 }
 
-export async function seedDefaultCompany(db) {
-  await query(db, `INSERT INTO companies (id, name, country, regime_tva)
-    VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
-  [DEMO_COMPANY_ID, 'Boutique Dakar SARL', 'Sénégal', 'non-assujetti']);
-  await query(db, `INSERT INTO users (id, company_id, whatsapp_number, name, role)
-    VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
-  ['user-001', DEMO_COMPANY_ID, '+221701234567', 'Ibrahima Sow', 'owner']);
-  for (const account of SYSCOHADA_ACCOUNTS) {
-    await query(db, `INSERT INTO accounts (company_id, code, label, class, type)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT (company_id, code) DO NOTHING`,
-    [DEMO_COMPANY_ID, account.code, account.label, Number(account.code[0]), account.type]);
-  }
-}
-
 export async function insertJournalEntry(db, data) {
   const {
-    id, company_id = DEMO_COMPANY_ID, entry_date = new Date().toISOString().slice(0, 10),
+    id, company_id, entry_date = new Date().toISOString().slice(0, 10),
     description, type, montant, source, confidence, status = 'posted', lines = [], message_raw = ''
   } = data;
   if (!Array.isArray(lines) || lines.length < 2) throw new Error('Une écriture comptable doit comporter au moins 2 lignes.');

@@ -45,8 +45,8 @@ found 0 vulnerabilities
 1. Création séquentielle du schéma...
    Schéma créé avec succès.
 2. Insertion des données par défaut (Entreprise, Utilisateur, Comptes SYSCOHADA)...
-   Entreprise : Boutique Dakar SARL (Sénégal, non-assujetti)
-   Utilisateur : Ibrahima Sow (+221701234567, owner)
+   Entreprise : NAFA SAAS (Sénégal, non-assujetti)
+   Utilisateur : Administrateur (+221701234567, owner)
    Comptes SYSCOHADA insérés : 15/15
 --- Initialisation terminée avec succès ---
 ```

@@ -50,8 +50,8 @@ describe('API Endpoints & Sécurité', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        name: 'Ibrahima Sow',
-        companyName: 'Boutique Dakar SARL',
+        name: 'Administrateur',
+        companyName: 'NAFA SAAS',
         email: 'owner@example.test',
         password: 'StrongTestPassword123!'
       })
@@ -344,11 +344,11 @@ describe('API Endpoints & Sécurité', () => {
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.id, testCompanyId);
-    assert.equal(body.name, 'Boutique Dakar SARL');
+    assert.equal(body.name, 'NAFA SAAS');
     assert.equal(body.country, 'Sénégal');
     assert.equal(body.regime_tva, 'non-assujetti');
     assert.equal(body.currency, 'FCFA');
-    assert.equal(body.owner_name, 'Ibrahima Sow');
+    assert.equal(body.owner_name, 'Administrateur');
   });
 
   test('PUT /api/company met à jour les informations et permet de basculer le régime TVA', async () => {
@@ -363,7 +363,7 @@ describe('API Endpoints & Sécurité', () => {
       address: 'Marché Sandaga, Dakar',
       legal_form: 'SAS',
       activity: 'Confection et vente de pagnes wax',
-      owner_name: 'Ibrahima Sow Gérant',
+      owner_name: 'Administrateur Gérant',
       owner_whatsapp: '+221770001122'
     };
 
@@ -380,7 +380,7 @@ describe('API Endpoints & Sécurité', () => {
     assert.equal(body.company.regime_tva, 'assujetti');
     assert.equal(body.company.tva_rate, 18);
     assert.equal(body.company.ninea, 'SN-DKR-2026-B-12345');
-    assert.equal(body.company.owner_name, 'Ibrahima Sow Gérant');
+    assert.equal(body.company.owner_name, 'Administrateur Gérant');
   });
 
   test('GET /api/reports/vat calcule le rapport TVA selon le régime actif', async () => {

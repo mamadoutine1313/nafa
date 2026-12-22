@@ -30,17 +30,11 @@ async function main() {
       (SELECT COUNT(*) FROM journal_entries) AS entries,
       (SELECT COUNT(*) FROM journal_lines) AS lines,
       (SELECT COUNT(*) FROM conversations) AS conversations,
-      (SELECT COUNT(*) FROM auth_sessions) AS sessions,
-      (SELECT COUNT(*) FROM companies WHERE id = 'demo-senegal') AS demo_company,
-      (SELECT COUNT(*) FROM users WHERE id = 'user-001') AS demo_user`);
+      (SELECT COUNT(*) FROM auth_sessions) AS sessions`);
     const counts = target.rows[0];
     const empty = ['companies', 'users', 'accounts', 'entries', 'lines', 'conversations', 'sessions']
       .every(key => Number(counts[key]) === 0);
-    const onlyFreshDemo = Number(counts.companies) === 1 && Number(counts.users) === 1 &&
-      Number(counts.accounts) === 96 && Number(counts.entries) === 0 && Number(counts.lines) === 0 &&
-      Number(counts.conversations) === 0 && Number(counts.sessions) === 0 &&
-      Number(counts.demo_company) === 1 && Number(counts.demo_user) === 1;
-    if (!empty && !onlyFreshDemo) {
+    if (!empty) {
       throw new Error('La base PostgreSQL contient déjà des données. Import annulé pour éviter les doublons.');
     }
     await withTransaction(postgres, async tx => {

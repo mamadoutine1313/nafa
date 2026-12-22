@@ -1544,10 +1544,10 @@
       <section class="company-banner" aria-labelledby="home-welcome-title">
         <div class="company-banner-content">
           <span class="welcome-eyebrow">VOTRE ESPACE DE GESTION</span>
-          <h2 id="home-welcome-title">Bienvenue chez <span id="banner-company-name">Boutique Dakar SARL</span></h2>
+          <h2 id="home-welcome-title">Bienvenue chez <span id="banner-company-name">Chargement ...</span></h2>
           <div class="welcome-context">
             <span id="banner-tva-badge" class="badge badge-success" style="font-size:0.75rem;">Régime : Non-assujetti (Franchise)</span>
-            <p id="banner-company-details">🇸🇳 Sénégal | Devise : FCFA | Dirigeant : Ibrahima Sow</p>
+            <p id="banner-company-details">🇸🇳 Sénégal | Devise : FCFA | Dirigeant : Administrateur</p>
           </div>
         </div>
     
@@ -1923,7 +1923,7 @@
           <div class="form-grid">
             <div class="form-group">
               <label for="company-name">Nom de l'entreprise / Raison sociale *</label>
-              <input type="text" id="company-name" class="form-control" placeholder="Ex : Boutique Dakar SARL" required />
+              <input type="text" id="company-name" class="form-control" placeholder="Ex : NAFA SAAS" required />
             </div>
 
             <div class="form-group">
@@ -1988,7 +1988,7 @@
           <div class="form-grid">
             <div class="form-group">
               <label for="company-owner-name">Nom & Prénom du Dirigeant / Gérant</label>
-              <input type="text" id="company-owner-name" class="form-control" placeholder="Ex : Ibrahima Sow" />
+              <input type="text" id="company-owner-name" class="form-control" placeholder="Ex : Administrateur" />
             </div>
 
             <div class="form-group">
@@ -2583,7 +2583,7 @@
 
       const bannerDetails = document.getElementById('banner-company-details');
       if (bannerDetails) {
-        bannerDetails.textContent = `${countryFlag} ${comp.country} | Forme : ${comp.legal_form || 'SARL'} | Gérant : ${comp.owner_name || 'Ibrahima Sow'} | ${comp.ninea ? 'NINEA : ' + comp.ninea : 'SYSCOHADA Révisé'}`;
+        bannerDetails.textContent = `${countryFlag} ${comp.country} | Forme : ${comp.legal_form || 'SARL'} | Gérant : ${comp.owner_name || 'Administrateur'} | ${comp.ninea ? 'NINEA : ' + comp.ninea : 'SYSCOHADA Révisé'}`;
       }
     }
 
