@@ -121,6 +121,11 @@ export async function initSchema(db) {
       action TEXT NOT NULL, details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS platform_admins (
+      email TEXT PRIMARY KEY,
+      added_by_email TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     CREATE TABLE IF NOT EXISTS platform_plans (
       plan_code TEXT PRIMARY KEY, label TEXT NOT NULL, amount_fcfa INTEGER NOT NULL DEFAULT 0 CHECK (amount_fcfa >= 0),
       duration_days INTEGER NOT NULL CHECK (duration_days BETWEEN 1 AND 3660),

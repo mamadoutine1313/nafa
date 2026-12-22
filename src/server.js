@@ -550,7 +550,12 @@ export function createApp(customDb) {
     process.env.PLATFORM_OWNER_EMAIL || '',
     ...(process.env.PLATFORM_ADMIN_EMAILS || '').split(',')
   ].map(email => email.trim().toLowerCase()).filter(Boolean))];
-  const isPlatformAdmin = req => platformAdminEmails().includes(req.auth.email?.trim().toLowerCase());
+  async function isPlatformAdmin(req) {
+    const email = req.auth?.email?.trim().toLowerCase();
+    if (!email) return false;
+    if (platformAdminEmails().includes(email)) return true;
+    return Boolean(await getRow(db, 'SELECT 1 FROM platform_admins WHERE email=?', [email]));
+  }
   async function hasPlatformFeature(userId, companyId, featureKey) {
     const userOverride = await getRow(db, 'SELECT enabled FROM platform_user_feature_grants WHERE user_id=? AND feature_key=?', [userId, featureKey]);
     if (userOverride) return userOverride.enabled === true;
@@ -561,8 +566,8 @@ export function createApp(customDb) {
     [randomUUID(), actorEmail, companyId, action, JSON.stringify(details)]);
 
   app.get('/api/platform/overview', async (req, res) => {
-    if (!isPlatformAdmin(req)) {
-      return res.status(403).json({ error: 'Accès réservé au propriétaire de la plateforme.' });
+    if (!await isPlatformAdmin(req)) {
+      return res.status(403).json({ error: 'Accès réservé à l’équipe d’administration.' });
     }
     const metrics = await getRow(db, `SELECT
       (SELECT COUNT(*)::int FROM companies) AS companies,
@@ -603,11 +608,73 @@ export function createApp(customDb) {
       JOIN users u ON u.id=a.accountant_user_id ORDER BY a.created_at DESC LIMIT 500`);
     const auditLog = await getRows(db, `SELECT a.id, a.actor_email, a.action, a.details_json, a.created_at, c.name AS company_name
       FROM platform_audit_log a LEFT JOIN companies c ON c.id=a.company_id ORDER BY a.created_at DESC LIMIT 100`);
-    return res.json({ metrics, companies, payments, users, plans, changeRequests, featureGrants, userFeatureGrants, companyAccess, auditLog });
+    const envAdmins = platformAdminEmails();
+    const dbAdmins = await getRows(db, `SELECT pa.email, pa.added_by_email, pa.created_at,
+      u.id AS user_id, u.name, u.email_verified, u.account_status
+      FROM platform_admins pa LEFT JOIN users u ON LOWER(u.email)=pa.email
+      ORDER BY pa.created_at DESC`);
+    const envUsers = envAdmins.length ? await getRows(db,
+      'SELECT LOWER(email) AS email, id AS user_id, name, email_verified, account_status FROM users WHERE LOWER(email) = ANY(?::text[])',
+      [envAdmins]) : [];
+    const envUserMap = new Map(envUsers.map(u => [u.email, u]));
+    const admins = [
+      ...envAdmins.map(email => {
+        const u = envUserMap.get(email);
+        return { email, source: 'env', removable: false, added_by_email: 'Configuration (.env)', created_at: null,
+          name: u?.name || null, email_verified: u?.email_verified ?? null, account_status: u?.account_status || null, has_account: Boolean(u?.user_id) };
+      }),
+      ...dbAdmins.filter(a => !envAdmins.includes(a.email)).map(a => ({
+        email: a.email, source: 'database', removable: true, added_by_email: a.added_by_email, created_at: a.created_at,
+        name: a.name || null, email_verified: a.email_verified ?? null, account_status: a.account_status || null, has_account: Boolean(a.user_id)
+      }))
+    ];
+    return res.json({ actorEmail: req.auth.email?.trim().toLowerCase() || '', metrics, companies, payments, users, plans, changeRequests, featureGrants, userFeatureGrants, companyAccess, admins, auditLog });
+  });
+
+  app.post('/api/platform/admins', async (req, res) => {
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      return res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    }
+    if (platformAdminEmails().includes(email)) {
+      return res.status(409).json({ error: 'Cette adresse est déjà administratrice via la configuration (.env).' });
+    }
+    const inserted = await query(db, `INSERT INTO platform_admins (email, added_by_email)
+      VALUES (?, ?) ON CONFLICT (email) DO NOTHING`, [email, req.auth.email.trim().toLowerCase()]);
+    if (!inserted.rowCount) {
+      return res.status(409).json({ error: 'Cette adresse fait déjà partie de l’équipe d’administration.' });
+    }
+    await auditPlatformAction(req.auth.email, null, 'platform_admin.add', { email });
+    const existingUser = await getRow(db, 'SELECT id, email_verified FROM users WHERE LOWER(email)=?', [email]);
+    const message = !existingUser
+      ? `${email} ajouté à l’équipe. Cette personne devra créer et confirmer son compte NAFA avec cette adresse pour ouvrir Diwaane.`
+      : (!existingUser.email_verified
+        ? `${email} ajouté à l’équipe. Elle devra confirmer son adresse e-mail avant de pouvoir ouvrir Diwaane.`
+        : `${email} ajouté à l’équipe d’administration.`);
+    return res.status(201).json({ email, message });
+  });
+
+  app.delete('/api/platform/admins/:email', async (req, res) => {
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const email = typeof req.params.email === 'string' ? req.params.email.trim().toLowerCase() : '';
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    }
+    if (platformAdminEmails().includes(email)) {
+      return res.status(409).json({ error: 'Les administrateurs configurés dans l’environnement (.env) ne peuvent pas être retirés depuis Diwaane.' });
+    }
+    if (email === req.auth.email?.trim().toLowerCase()) {
+      return res.status(409).json({ error: 'Vous ne pouvez pas retirer votre propre accès administrateur.' });
+    }
+    const deleted = await query(db, 'DELETE FROM platform_admins WHERE email=?', [email]);
+    if (!deleted.rowCount) return res.status(404).json({ error: 'Administrateur introuvable.' });
+    await auditPlatformAction(req.auth.email, null, 'platform_admin.remove', { email });
+    return res.json({ message: `${email} retiré de l’équipe d’administration.` });
   });
 
   app.post('/api/platform/companies/:companyId/subscription', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const { companyId } = req.params;
     const action = req.body?.action;
     if (!['suspend', 'reactivate'].includes(action)) return res.status(400).json({ error: 'Action inconnue.' });
@@ -628,7 +695,7 @@ export function createApp(customDb) {
   });
 
   app.post('/api/platform/payments/:paymentId/refund', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const order = await getRow(db, `SELECT id, company_id, provider, provider_token, status, amount_fcfa FROM commercial_payment_orders WHERE id=?`, [req.params.paymentId]);
     if (!order) return res.status(404).json({ error: 'Paiement introuvable.' });
     if (order.provider !== 'wave') return res.status(409).json({ error: 'Remboursement API disponible uniquement pour Wave.' });
@@ -655,7 +722,7 @@ export function createApp(customDb) {
   });
 
   app.put('/api/platform/plans/:planCode', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const { label, amountFcfa, durationDays, enabled } = req.body || {};
     const amount = Number(amountFcfa), days = Number(durationDays);
     if (!['essai', 'mensuel', 'annuel'].includes(req.params.planCode) || typeof label !== 'string' || !label.trim() ||
@@ -669,7 +736,7 @@ export function createApp(customDb) {
   });
 
   app.post('/api/platform/plan-requests/:requestId/review', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const decision = req.body?.decision;
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
     if (!['approve', 'reject'].includes(decision)) return res.status(400).json({ error: 'Décision invalide.' });
@@ -697,7 +764,7 @@ export function createApp(customDb) {
   });
 
   app.post('/api/platform/users/:userId/companies', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const companyIds = Array.isArray(req.body?.companyIds) ? [...new Set(req.body.companyIds.filter(id => typeof id === 'string' && id.length <= 160))].slice(0, 100) : [];
     const user = await getRow(db, 'SELECT id, company_id FROM users WHERE id=?', [req.params.userId]);
     if (!user) return res.status(404).json({ error: 'Utilisateur introuvable.' });
@@ -709,7 +776,7 @@ export function createApp(customDb) {
       for (const companyId of selected) await query(tx, `INSERT INTO accountant_company_access
         (company_id, accountant_user_id, granted_by_user_id, status, revoked_at) VALUES (?, ?, ?, 'active', NULL)
         ON CONFLICT (company_id, accountant_user_id) DO UPDATE SET granted_by_user_id=EXCLUDED.granted_by_user_id,
-        status='active', revoked_at=NULL, created_at=NOW()`, [companyId, user.id, user.id]);
+        status='active', revoked_at=NULL, created_at=NOW()`, [companyId, user.id, req.auth.user_id]);
       for (const featureKey of ['cabinet_access', 'multi_company']) await query(tx, `INSERT INTO platform_user_feature_grants
         (user_id, feature_key, enabled, granted_by_email) VALUES (?, ?, TRUE, ?)
         ON CONFLICT (user_id, feature_key) DO UPDATE SET enabled=TRUE, granted_by_email=EXCLUDED.granted_by_email, updated_at=NOW()`,
@@ -720,7 +787,7 @@ export function createApp(customDb) {
   });
 
   app.delete('/api/platform/users/:userId/companies/:companyId', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const result = await query(db, `UPDATE accountant_company_access SET status='revoked', revoked_at=NOW()
       WHERE accountant_user_id=? AND company_id=? AND status='active'`, [req.params.userId, req.params.companyId]);
     if (!result.rowCount) return res.status(404).json({ error: 'Accès actif introuvable.' });
@@ -731,7 +798,7 @@ export function createApp(customDb) {
   });
 
   app.put('/api/platform/users/:userId/status', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const status = req.body?.status;
     if (!['active', 'suspended'].includes(status)) return res.status(400).json({ error: 'État de compte invalide.' });
     const user = await getRow(db, 'SELECT id FROM users WHERE id=?', [req.params.userId]);
@@ -742,8 +809,84 @@ export function createApp(customDb) {
     return res.json({ message: status === 'suspended' ? 'Compte suspendu et sessions révoquées.' : 'Compte réactivé.' });
   });
 
+  app.delete('/api/platform/companies/:companyId', async (req, res) => {
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const { companyId } = req.params;
+    const company = await getRow(db, 'SELECT id, name FROM companies WHERE id=?', [companyId]);
+    if (!company) return res.status(404).json({ error: 'Entreprise introuvable.' });
+    if (req.auth.primary_company_id === companyId) {
+      return res.status(409).json({ error: 'Vous ne pouvez pas supprimer votre propre entreprise.' });
+    }
+    const confirmName = typeof req.body?.confirmName === 'string' ? req.body.confirmName.trim() : '';
+    if (!confirmName || confirmName !== company.name.trim()) {
+      return res.status(400).json({ error: 'Confirmation invalide : saisissez le nom exact de l’entreprise.' });
+    }
+    const companyUsers = await getRows(db, 'SELECT id, email FROM users WHERE company_id=?', [companyId]);
+    const envAdmins = new Set(platformAdminEmails());
+    const userEmails = companyUsers.map(u => u.email?.trim().toLowerCase()).filter(Boolean);
+    if (userEmails.some(email => envAdmins.has(email))) {
+      return res.status(409).json({ error: 'Impossible de supprimer une entreprise qui héberge un administrateur configuré dans l’environnement (.env).' });
+    }
+    if (userEmails.length) {
+      const dbAdmin = await getRow(db, 'SELECT email FROM platform_admins WHERE email = ANY(?::text[]) LIMIT 1', [userEmails]);
+      if (dbAdmin) {
+        return res.status(409).json({ error: `Impossible de supprimer cette entreprise : ${dbAdmin.email} fait partie de l’équipe d’administration. Retirez d’abord son rôle administrateur.` });
+      }
+    }
+    await withTransaction(db, async tx => {
+      const locked = await getRow(tx, 'SELECT id FROM companies WHERE id=? FOR UPDATE', [companyId]);
+      if (!locked) return;
+      await query(tx, 'UPDATE auth_sessions SET selected_company_id=NULL WHERE selected_company_id=?', [companyId]);
+      await query(tx, 'DELETE FROM pending_journal_entries WHERE company_id=?', [companyId]);
+      await query(tx, 'DELETE FROM journal_entries WHERE company_id=?', [companyId]);
+      await query(tx, 'DELETE FROM conversations WHERE company_id=?', [companyId]);
+      await query(tx, 'DELETE FROM accounts WHERE company_id=?', [companyId]);
+      await query(tx, 'DELETE FROM users WHERE company_id=?', [companyId]);
+      await query(tx, 'DELETE FROM companies WHERE id=?', [companyId]);
+    });
+    await auditPlatformAction(req.auth.email, null, 'company.delete', {
+      companyId: company.id,
+      companyName: company.name,
+      deletedUsers: companyUsers.length
+    });
+    return res.json({ message: `Entreprise « ${company.name} » supprimée définitivement (${companyUsers.length} utilisateur(s) supprimé(s)).` });
+  });
+
+  app.delete('/api/platform/users/:userId', async (req, res) => {
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const { userId } = req.params;
+    const user = await getRow(db, 'SELECT id, email, name, company_id FROM users WHERE id=?', [userId]);
+    if (!user) return res.status(404).json({ error: 'Utilisateur introuvable.' });
+    if (user.id === req.auth.user_id) {
+      return res.status(409).json({ error: 'Vous ne pouvez pas supprimer votre propre compte.' });
+    }
+    const normalizedEmail = user.email?.trim().toLowerCase() || '';
+    if (normalizedEmail && platformAdminEmails().includes(normalizedEmail)) {
+      return res.status(409).json({ error: 'Impossible de supprimer un administrateur configuré dans l’environnement (.env).' });
+    }
+    if (normalizedEmail) {
+      const dbAdmin = await getRow(db, 'SELECT 1 FROM platform_admins WHERE email=?', [normalizedEmail]);
+      if (dbAdmin) {
+        return res.status(409).json({ error: 'Retirez d’abord cet utilisateur de l’équipe d’administration avant de supprimer son compte.' });
+      }
+    }
+    const expectedConfirm = normalizedEmail || user.id;
+    const confirmEmail = typeof req.body?.confirmEmail === 'string' ? req.body.confirmEmail.trim().toLowerCase() : '';
+    if (!confirmEmail || confirmEmail !== expectedConfirm.toLowerCase()) {
+      return res.status(400).json({ error: 'Confirmation invalide : saisissez l’adresse e-mail exacte de l’utilisateur.' });
+    }
+    const deleted = await query(db, 'DELETE FROM users WHERE id=?', [user.id]);
+    if (!deleted.rowCount) return res.status(404).json({ error: 'Utilisateur introuvable.' });
+    await auditPlatformAction(req.auth.email, user.company_id, 'user.delete', {
+      userId: user.id,
+      email: user.email,
+      name: user.name
+    });
+    return res.json({ message: `Utilisateur « ${user.email || user.name} » supprimé définitivement.` });
+  });
+
   app.put('/api/platform/companies/:companyId/features/:featureKey', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const featureKey = req.params.featureKey;
     const allowedFeatures = new Set(['advanced_reports', 'sage_export', 'ai_assistant', 'multi_company', 'cabinet_access', 'annual_statements']);
     if (!allowedFeatures.has(featureKey) || typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Autorisation fonctionnelle invalide.' });
@@ -763,7 +906,7 @@ export function createApp(customDb) {
   });
 
   app.put('/api/platform/users/:userId/features/:featureKey', async (req, res) => {
-    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    if (!await isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const featureKey = req.params.featureKey;
     const allowedFeatures = new Set(['advanced_reports', 'sage_export', 'ai_assistant', 'multi_company', 'cabinet_access', 'annual_statements']);
     if (!allowedFeatures.has(featureKey) || typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Autorisation fonctionnelle invalide.' });
