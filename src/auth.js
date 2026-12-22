@@ -51,13 +51,28 @@ export async function createSession(db, userId) {
 export async function findSession(db, token) {
   if (!token) return null;
   return await getRow(db, `
-    SELECT u.id AS user_id, u.email, u.name, u.role, u.company_id,
+    SELECT u.id AS user_id, u.email, u.name, u.role, u.company_id AS primary_company_id,
+           c.id AS company_id,
+           (c.id = u.company_id) AS is_primary_company,
            c.name AS company_name, s.expires_at, cs.status AS subscription_status,
            cs.trial_ends_at, cs.current_period_end
     FROM auth_sessions s JOIN users u ON u.id = s.user_id
-    JOIN companies c ON c.id = u.company_id
+    JOIN companies c ON c.id = CASE
+      WHEN s.selected_company_id IS NULL OR s.selected_company_id = u.company_id THEN u.company_id
+      WHEN EXISTS (
+        SELECT 1 FROM accountant_company_access aca
+        WHERE aca.company_id = s.selected_company_id AND aca.accountant_user_id = u.id AND aca.status = 'active'
+      ) AND COALESCE(
+        (SELECT fug.enabled FROM platform_user_feature_grants fug WHERE fug.user_id=u.id AND fug.feature_key='multi_company'),
+        (SELECT cfg.enabled FROM platform_feature_grants cfg WHERE cfg.company_id=u.company_id AND cfg.feature_key='multi_company'), FALSE
+      ) AND COALESCE(
+        (SELECT fug.enabled FROM platform_user_feature_grants fug WHERE fug.user_id=u.id AND fug.feature_key='cabinet_access'),
+        (SELECT cfg.enabled FROM platform_feature_grants cfg WHERE cfg.company_id=s.selected_company_id AND cfg.feature_key='cabinet_access'), FALSE
+      ) THEN s.selected_company_id
+      ELSE u.company_id
+    END
     LEFT JOIN company_subscriptions cs ON cs.company_id = c.id
-    WHERE s.token_hash = ? AND s.expires_at > ?
+    WHERE s.token_hash = ? AND s.expires_at > ? AND u.account_status = 'active'
   `, [tokenHash(token), new Date().toISOString()]);
 }
 
@@ -129,17 +144,50 @@ export async function verifyEmailToken(db, token) {
   });
 }
 
+export async function createPasswordResetRequest(db, email) {
+  const normalizedEmail = normalizeEmail(email);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || normalizedEmail.length > 254) return null;
+  const user = await getRow(db, 'SELECT id, email, name FROM users WHERE email = ? AND email_verified = TRUE', [normalizedEmail]);
+  if (!user) return null;
+  const token = randomBytes(32).toString('base64url');
+  await withTransaction(db, async tx => {
+    await query(tx, `UPDATE password_reset_tokens SET consumed_at = NOW()
+      WHERE user_id = ? AND consumed_at IS NULL`, [user.id]);
+    await query(tx, `INSERT INTO password_reset_tokens (token_hash, user_id, expires_at)
+      VALUES (?, ?, ?)`, [tokenHash(token), user.id, new Date(Date.now() + 60 * 60 * 1000).toISOString()]);
+  });
+  return { token, email: user.email, name: user.name };
+}
+
+export async function resetPasswordWithToken(db, token, password) {
+  if (typeof token !== 'string' || token.length < 30 || token.length > 200) return false;
+  if (typeof password !== 'string' || password.length < 12 || password.length > 128) {
+    throw new Error('Le mot de passe doit contenir entre 12 et 128 caractères.');
+  }
+  return withTransaction(db, async tx => {
+    const record = await getRow(tx, `SELECT user_id FROM password_reset_tokens
+      WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > NOW()
+      FOR UPDATE`, [tokenHash(token)]);
+    if (!record) return false;
+    await query(tx, 'UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(password), record.user_id]);
+    await query(tx, `UPDATE password_reset_tokens SET consumed_at = NOW()
+      WHERE user_id = ? AND consumed_at IS NULL`, [record.user_id]);
+    await query(tx, 'DELETE FROM auth_sessions WHERE user_id = ?', [record.user_id]);
+    return true;
+  });
+}
+
 export async function authenticateAccount(db, { email, password }) {
   const normalizedEmail = normalizeEmail(email);
   if (typeof password !== 'string' || password.length > 128) return null;
   const user = await getRow(db, `
-    SELECT u.id, u.email, u.name, u.role, u.company_id, u.password_hash, u.email_verified,
+    SELECT u.id, u.email, u.name, u.role, u.company_id, u.password_hash, u.email_verified, u.account_status,
            c.name AS company_name
     FROM users u JOIN companies c ON c.id = u.company_id WHERE u.email = ?
   `, [normalizedEmail]);
   const valid = user ? verifyPassword(password, user.password_hash)
     : verifyPassword(password, DUMMY_PASSWORD_HASH);
-  if (!user || !valid) return null;
+  if (!user || user.account_status === 'suspended' || !valid) return null;
   if (!user.email_verified) return { unverified: true, email: user.email };
   return {
     userId: user.id, companyId: user.company_id, companyName: user.company_name,

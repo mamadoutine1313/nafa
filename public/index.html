@@ -135,6 +135,7 @@
       font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       transition: background-color 0.25s ease, border-color 0.25s ease, color 0.15s ease;
     }
+    [hidden] { display: none !important; }
 
     body {
       background-color: var(--bg);
@@ -1221,6 +1222,12 @@
     .plan-card button { margin-top:auto; width:100%; }
     .plan-highlight { border-color:var(--primary); box-shadow:0 5px 20px rgba(14,159,110,.12); }
     .auth-switch { border: 0; background: none; color: var(--primary-dark); cursor: pointer; text-decoration: underline; }
+    .accounting-client-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); gap:1rem; margin-top:1rem; }
+    .accounting-client-card { border:1px solid var(--border); border-radius:var(--radius); padding:1.1rem; background:var(--card-bg); display:flex; flex-direction:column; gap:.55rem; }
+    .accounting-client-card h3,.accounting-client-card p { margin:0; }
+    .accounting-client-card .btn { margin-top:.4rem; }
+    .accounting-access-row { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:.75rem; border:1px solid var(--border); border-radius:var(--radius-sm); padding:.75rem; margin-top:.6rem; }
+    .accounting-switcher { min-width:190px; max-width:260px; padding:.5rem .7rem; }
 
     /* Finitions ergonomiques : navigation, lisibilité et petits écrans */
     :root { --radius: 12px; --radius-sm: 8px; }
@@ -1480,6 +1487,7 @@
       <label id="auth-terms-label" class="commercial-consent" hidden><input id="auth-terms" name="acceptTerms" type="checkbox" value="true"> <span>J’accepte les <a href="/conditions-utilisation.html" target="_blank" rel="noopener">conditions d’utilisation</a> et la <a href="/politique-confidentialite.html" target="_blank" rel="noopener">politique de confidentialité</a>.</span></label>
       <div id="auth-error" role="alert"></div>
       <button id="auth-resend-verification" type="button" class="auth-switch" style="width:100%; margin-bottom:0.75rem;" hidden>Renvoyer le lien de validation</button>
+      <button id="auth-forgot-password" type="button" class="auth-switch" style="width:100%; margin-bottom:0.75rem;">Mot de passe oublié ?</button>
       <button id="auth-submit" type="submit" class="btn btn-primary" style="width:100%;">Se connecter</button>
       <button id="auth-toggle" type="button" class="auth-switch" style="width:100%;">Créer un compte entreprise</button>
       </form>
@@ -1504,6 +1512,7 @@
 
       <!-- CONTRÔLES D'ENTREPRISE & TOGGLE THÈME -->
       <div class="header-controls">
+        <select id="accounting-company-switcher" class="form-control accounting-switcher" data-platform-feature="multi_company" aria-label="Entreprise active" title="Changer de dossier comptable" hidden onchange="switchAccountingCompany(this.value)"></select>
         <div class="company-pill" onclick="switchTab('company')" style="cursor:pointer;" title="Cliquez pour configurer l'entreprise et la TVA">
           <div class="live-dot" title="Moteur Comptable Déterministe Actif"></div>
           <span id="header-company-country">🇸🇳 Sénégal</span>
@@ -1529,9 +1538,10 @@
     <nav class="nav-tabs" aria-label="Navigation principale">
     <button class="tab-btn active" onclick="switchTab('dashboard')">📊 Tableau de bord</button>
     <button class="tab-btn" onclick="switchTab('entries')">📑 Écritures</button>
-    <button class="tab-btn" onclick="switchTab('reports')">📈 Rapports financiers</button>
+    <button class="tab-btn" data-platform-feature="advanced_reports" hidden onclick="switchTab('reports')">📈 Rapports financiers</button>
     <button class="tab-btn" onclick="switchTab('company')">🏢 Mon Entreprise & TVA</button>
     <button class="tab-btn" onclick="switchTab('commercial')">💼 Abonnement</button>
+    <button id="accounting-cabinet-nav" class="tab-btn" data-platform-feature="cabinet_access" onclick="switchTab('accounting-cabinet')" hidden>Cabinet comptable</button>
   </nav>
 
   <main>
@@ -1672,7 +1682,7 @@
           Saisissez une transaction en langage naturel (ex: vente, achat, loyer, carburant, salaire, retrait...). Le moteur déterministe applique les règles strictes SYSCOHADA.
         </p>
 
-        <form class="simulator-form" onsubmit="handleSendMessage(event)">
+        <form class="simulator-form" data-platform-feature="ai_assistant" hidden onsubmit="handleSendMessage(event)">
           <label class="visually-hidden" for="message-input">Décrivez l’opération comptable à enregistrer</label>
           <input 
             type="text" 
@@ -1793,7 +1803,7 @@
     <!-- ==========================================================================
          ONGLET 4 : RAPPORTS FINANCIERS (BALANCE & RÉSULTAT)
          ========================================================================== -->
-    <div id="tab-reports" class="tab-content">
+    <div id="tab-reports" class="tab-content" data-platform-feature="advanced_reports" hidden>
 
       <section class="simulator-card" style="margin-bottom:1.25rem;">
         <div style="display:flex; flex-wrap:wrap; align-items:end; gap:1rem; justify-content:space-between;">
@@ -1806,7 +1816,7 @@
               <label for="report-year">Année</label>
               <select id="report-year" class="form-control" onchange="loadReports()"></select>
             </div>
-            <button type="button" class="btn btn-primary" onclick="exportSageCsv()">⇩ Exporter les écritures pour Sage</button>
+            <button type="button" class="btn btn-primary" data-platform-feature="sage_export" hidden onclick="exportSageCsv()">⇩ Exporter les écritures pour Sage</button>
           </div>
         </div>
         <p style="font-size:.78rem; color:var(--text-muted); margin:.75rem 0 0;">Export CSV avec séparateur « ; » et colonnes d’import Sage. Vérifiez le format d’import attendu par votre version de Sage avant intégration.</p>
@@ -1867,7 +1877,7 @@
         </div>
       </div>
 
-      <section class="simulator-card" style="margin-bottom:2rem;">
+      <section class="simulator-card" data-platform-feature="annual_statements" hidden style="margin-bottom:2rem;">
         <div class="simulator-title"><span>📊 Bilan annuel — Actif / Passif</span><span id="balance-sheet-date" class="badge badge-info"></span></div>
         <p class="simulator-desc">Situation des comptes de bilan à la clôture de l’exercice sélectionné, mouvements antérieurs inclus.</p>
         <div class="table-container">
@@ -1912,7 +1922,20 @@
     <!-- ==========================================================================
          ONGLET 5 : CONFIGURATION ENTREPRISE & RÉGIME TVA
          ========================================================================== -->
+    <section id="tab-accounting-cabinet" class="tab-content">
+      <div class="company-settings-card">
+        <span class="welcome-eyebrow">ESPACE PROFESSIONNEL</span>
+        <h2 style="margin:.35rem 0;">Cabinet comptable</h2>
+        <p class="simulator-desc">Retrouvez les entreprises qui vous ont autorisé à gérer leur dossier. Chaque accès est accordé par le dirigeant depuis les paramètres de son entreprise.</p>
+        <div id="accounting-client-list" class="accounting-client-grid" aria-live="polite"></div>
+      </div>
+    </section>
+
     <div id="tab-company" class="tab-content">
+      <div id="accounting-company-readonly" class="company-settings-card" hidden>
+        <strong>Dossier partagé en consultation.</strong>
+        <p class="simulator-desc" style="margin:0.35rem 0 0;">L’accès expert-comptable permet de gérer les écritures et rapports. Seul le dirigeant peut modifier les informations légales et les autorisations.</p>
+      </div>
       <div class="company-settings-card">
         <form id="company-form" onsubmit="handleSaveCompany(event)">
           
@@ -2077,6 +2100,20 @@
           </div>
         </form>
       </div>
+      <section id="accountant-access-panel" class="company-settings-card" data-platform-feature="cabinet_access" hidden>
+        <span class="welcome-eyebrow">ACCÈS DU CABINET</span>
+        <h2 style="margin:.35rem 0;">Autoriser votre expert-comptable</h2>
+        <p class="simulator-desc">Saisissez l’adresse du compte NAFA de votre expert. L’accès concerne votre entreprise principale, même si vous consultez actuellement un dossier client. Vous pourrez le retirer à tout moment.</p>
+        <form id="accountant-access-form" onsubmit="grantAccountantAccess(event)" style="display:flex; gap:.75rem; flex-wrap:wrap; align-items:end;">
+          <div class="form-group" style="flex:1; min-width:240px;">
+            <label for="accountant-email">Adresse e-mail du compte NAFA</label>
+            <input id="accountant-email" class="form-control" type="email" autocomplete="email" required placeholder="expert@cabinet.sn" />
+          </div>
+          <button class="btn btn-primary" id="accountant-grant-button" type="submit">Autoriser l’accès</button>
+        </form>
+        <p id="accountant-access-status" role="status" class="simulator-desc"></p>
+        <div id="accountant-access-list"></div>
+      </section>
     </div>
     <section id="tab-commercial" class="tab-content">
       <div class="company-settings-card">
@@ -2085,19 +2122,9 @@
         <div id="subscription-summary" class="commercial-summary">Chargement de votre abonnement…</div>
         <button id="cancel-subscription" class="btn btn-secondary" type="button" onclick="cancelSubscription()">Résilier à la fin de la période</button>
         <h3 style="margin-top:1.5rem">Choisissez votre formule</h3>
-        <div class="plan-grid">
-          <article class="plan-card"><span class="badge badge-success">Découverte</span><h3>Essai gratuit</h3><p class="plan-price">0 <small>FCFA</small></p><p>30 jours · une fois par adresse e-mail</p><button class="btn btn-secondary" disabled>Activé après validation de l’e-mail</button></article>
-          <article class="plan-card"><span class="badge badge-success">Flexible</span><h3>Mensuel</h3><p class="plan-price">5 000 <small>FCFA / mois</small></p><p>Accès complet pendant 30 jours</p><button class="btn btn-primary" onclick="startCheckout('mensuel')">Payer avec Wave</button></article>
-          <article class="plan-card plan-highlight"><span class="badge badge-success">Économisez 10 000 FCFA</span><h3>Annuel</h3><p class="plan-price">50 000 <small>FCFA / an</small></p><p><s>60 000 FCFA</s> · soit 4 167 FCFA/mois</p><button class="btn btn-primary" onclick="startCheckout('annuel')">Payer avec Wave</button></article>
-        </div>
+        <div id="commercial-plan-cards" class="plan-grid"></div>
+        <div class="company-settings-card" style="margin-top:1rem;"><h3>Demander un changement d’offre</h3><p class="simulator-desc">L’équipe NAFA étudiera votre demande et vous répondra depuis la plateforme.</p><div style="display:flex;gap:.7rem;flex-wrap:wrap;align-items:end;"><div class="form-group"><label for="requested-plan">Offre demandée</label><select id="requested-plan" class="form-control"></select></div><div class="form-group" style="flex:1;min-width:200px;"><label for="plan-request-message">Message (facultatif)</label><input id="plan-request-message" class="form-control" maxlength="500" placeholder="Précisez votre demande" /></div><button class="btn btn-primary" type="button" onclick="requestPlanChange()">Envoyer la demande</button></div><p id="plan-request-status" role="status" class="simulator-desc"></p></div>
         <p class="commercial-note">Wave Business : paiement sécurisé dans Wave, puis confirmation côté serveur. Paiement ponctuel, sans renouvellement automatique. Le prestataire bancaire pour les cartes reste à raccorder avant d’activer ce moyen de paiement.</p>
-      </div>
-      <div id="platform-owner-panel" class="company-settings-card" hidden>
-        <h2>Administration NAFA</h2>
-        <div id="platform-metrics" class="commercial-summary"></div>
-        <h3>Paiements et remboursements</h3>
-        <div class="table-container"><table><thead><tr><th>Entreprise</th><th>Référence</th><th>Formule</th><th>Montant</th><th>Moyen</th><th>État</th><th>Date</th><th>Action</th></tr></thead><tbody id="platform-payments"></tbody></table></div>
-        <div class="table-container"><table><thead><tr><th>Entreprise</th><th>Contact</th><th>Offre</th><th>État</th><th>Fin</th><th>Action</th></tr></thead><tbody id="platform-companies"></tbody></table></div>
       </div>
     </section>
   </main>
@@ -2129,6 +2156,9 @@
        ========================================================================== -->
   <script>
     let isRegistrationMode = false;
+    let isPrimaryCompanyContext = true;
+    let isCompanyOwner = false;
+    let enabledPlatformFeatures = new Set();
     const nativeFetch = window.fetch.bind(window);
     window.fetch = async (...args) => {
       const response = await nativeFetch(...args);
@@ -2152,6 +2182,7 @@
       document.getElementById('auth-terms').required = registerMode;
       document.getElementById('auth-terms').checked = false;
       document.getElementById('auth-resend-verification').hidden = true;
+      document.getElementById('auth-forgot-password').hidden = registerMode;
       document.getElementById('auth-title').textContent = registerMode ? 'Créer votre espace entreprise' : 'Connexion à votre espace';
       document.getElementById('auth-description').textContent = registerMode
         ? 'Un espace privé et un plan comptable seront créés pour votre entreprise.'
@@ -2172,12 +2203,17 @@
       if (!response.ok) return showAuthentication();
       const data = await response.json();
       document.body.classList.add('authenticated');
+      isPrimaryCompanyContext = Boolean(data.isPrimaryCompany);
+      isCompanyOwner = data.user?.role === 'owner';
       const companySubtitle = document.getElementById('header-company-subtitle');
       if (companySubtitle && data.company?.name) companySubtitle.textContent = data.company.name;
       initTheme();
+      await loadAccountingWorkspace();
+      await loadFeatureVisibility();
       renderTestMessages();
       loadDashboard();
       loadCompanyForm();
+      loadCompanyAccountants();
       loadPendingDrafts();
       loadCommercial();
       handlePaymentReturn();
@@ -2188,7 +2224,182 @@
       showAuthentication();
     }
 
+    async function loadFeatureVisibility() {
+      const response = await fetch('/api/commercial/features');
+      if (!response.ok) return;
+      const { features = [] } = await response.json();
+      enabledPlatformFeatures = new Set(features);
+      document.querySelectorAll('[data-platform-feature]').forEach(control => {
+        const requiresMultipleCompanies = ['multi_company', 'cabinet_access'].includes(control.dataset.platformFeature) && control.id !== 'accountant-access-panel' &&
+          document.getElementById('accounting-company-switcher').options.length < 2;
+        control.hidden = !features.includes(control.dataset.platformFeature) || requiresMultipleCompanies;
+      });
+    }
+
+    async function loadAccountingWorkspace() {
+      const response = await fetch('/api/accounting/companies');
+      if (!response.ok) return;
+      const { companies = [], activeCompanyId } = await response.json();
+      const switcher = document.getElementById('accounting-company-switcher');
+      const cabinetNav = document.getElementById('accounting-cabinet-nav');
+      switcher.replaceChildren();
+      for (const company of companies) {
+        const option = document.createElement('option');
+        option.value = company.id;
+        option.textContent = company.is_primary ? `${company.name} · Mon entreprise` : company.name;
+        option.selected = company.id === activeCompanyId;
+        switcher.appendChild(option);
+      }
+      switcher.hidden = companies.length < 2;
+      cabinetNav.hidden = companies.length < 2;
+      const list = document.getElementById('accounting-client-list');
+      list.replaceChildren();
+      if (companies.length < 2) {
+        const empty = document.createElement('p');
+        empty.className = 'simulator-desc';
+        empty.textContent = 'Aucun dossier partagé pour le moment. Demandez à chaque dirigeant de vous autoriser depuis son onglet « Mon Entreprise & TVA ».';
+        list.appendChild(empty);
+        return;
+      }
+      for (const company of companies) {
+        const card = document.createElement('article');
+        card.className = 'accounting-client-card';
+        const label = document.createElement('span');
+        label.className = `badge ${company.is_primary ? 'badge-primary' : 'badge-success'}`;
+        label.textContent = company.is_primary ? 'Cabinet' : 'Dossier partagé';
+        const name = document.createElement('h3');
+        name.textContent = company.name;
+        const country = document.createElement('p');
+        country.className = 'simulator-desc';
+        country.textContent = company.country || '';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = company.id === activeCompanyId ? 'btn btn-secondary' : 'btn btn-primary';
+        button.textContent = company.id === activeCompanyId ? 'Dossier actif' : 'Ouvrir le dossier';
+        button.disabled = company.id === activeCompanyId;
+        button.addEventListener('click', () => switchAccountingCompany(company.id));
+        card.append(label, name, country, button);
+        list.appendChild(card);
+      }
+    }
+
+    async function switchAccountingCompany(companyId) {
+      if (!companyId) return;
+      const switcher = document.getElementById('accounting-company-switcher');
+      switcher.disabled = true;
+      try {
+        const response = await fetch('/api/accounting/active-company', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ companyId })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Changement de dossier impossible.');
+        window.location.reload();
+      } catch (error) {
+        showToast(error.message, 'error');
+        switcher.disabled = false;
+        await loadAccountingWorkspace();
+      }
+    }
+
+    async function loadCompanyAccountants() {
+      const panel = document.getElementById('accountant-access-panel');
+      panel.hidden = !isCompanyOwner;
+      if (!isCompanyOwner) return;
+      const response = await fetch('/api/company/accountants');
+      if (!response.ok) {
+        document.getElementById('accountant-access-status').textContent = 'Impossible de charger les accès du cabinet. Actualisez la page et réessayez.';
+        return;
+      }
+      const { accountants = [] } = await response.json();
+      const container = document.getElementById('accountant-access-list');
+      container.replaceChildren();
+      for (const accountant of accountants) {
+        const row = document.createElement('div');
+        row.className = 'accounting-access-row';
+        const details = document.createElement('span');
+        details.textContent = `${accountant.name} · ${accountant.email} · ${accountant.status === 'active' ? 'Accès actif' : 'Révoqué'}`;
+        row.appendChild(details);
+        if (accountant.status === 'active') {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'btn btn-secondary';
+          button.textContent = 'Retirer l’accès';
+          button.addEventListener('click', () => revokeAccountantAccess(accountant.id));
+          row.appendChild(button);
+        }
+        container.appendChild(row);
+      }
+    }
+
+    async function grantAccountantAccess(event) {
+      event.preventDefault();
+      const status = document.getElementById('accountant-access-status');
+      const button = document.getElementById('accountant-grant-button');
+      button.disabled = true;
+      status.textContent = 'Vérification du compte et attribution de l’accès…';
+      try {
+        const response = await fetch('/api/company/accountants', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: document.getElementById('accountant-email').value })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Impossible d’autoriser cet expert.');
+        status.textContent = result.message;
+        document.getElementById('accountant-access-form').reset();
+        await loadCompanyAccountants();
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function revokeAccountantAccess(userId) {
+      if (!confirm('Retirer l’accès de cet expert à votre entreprise ?')) return;
+      const response = await fetch(`/api/company/accountants/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+      const result = await response.json();
+      if (!response.ok) return showToast(result.error || 'Impossible de retirer cet accès.', 'error');
+      showToast(result.message);
+      await loadCompanyAccountants();
+    }
+
     document.getElementById('auth-toggle').addEventListener('click', () => setAuthMode(!isRegistrationMode));
+    document.getElementById('auth-forgot-password').addEventListener('click', async (event) => {
+      const email = document.getElementById('auth-email').value.trim();
+      const errorBox = document.getElementById('auth-error');
+      const button = event.currentTarget;
+      if (!email) {
+        errorBox.textContent = 'Saisissez votre adresse e-mail pour recevoir un lien de réinitialisation.';
+        document.getElementById('auth-email').focus();
+        return;
+      }
+      button.disabled = true;
+      errorBox.style.color = 'var(--primary)';
+      errorBox.textContent = 'Envoi de la demande…';
+      try {
+        const response = await fetch('/api/auth/forgot-password', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Demande impossible.');
+        errorBox.textContent = result.message;
+        if (result.developmentResetUrl) {
+          const link = document.createElement('a');
+          link.href = result.developmentResetUrl;
+          link.textContent = 'Ouvrir le lien de réinitialisation (développement local)';
+          link.style.display = 'block';
+          link.style.marginTop = '.5rem';
+          errorBox.appendChild(link);
+        }
+      } catch (error) {
+        errorBox.style.color = 'var(--danger)';
+        errorBox.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
     document.getElementById('auth-resend-verification').addEventListener('click', async () => {
       const errorBox = document.getElementById('auth-error');
       const button = document.getElementById('auth-resend-verification');
@@ -2232,14 +2443,7 @@
           return;
         }
         errorBox.style.color = 'var(--danger)';
-        document.body.classList.add('authenticated');
-        if (result.user?.companyName) document.getElementById('header-company-subtitle').textContent = result.user.companyName;
-        else if (result.company?.name) document.getElementById('header-company-subtitle').textContent = result.company.name;
-        await loadDashboard();
-        await loadCompanyForm();
-        await loadPendingDrafts();
-        loadCommercial();
-        handlePaymentReturn();
+        await initializeAuthentication();
       } catch (error) {
         errorBox.textContent = error.message;
         document.getElementById('auth-resend-verification').hidden = !isRegistrationMode;
@@ -2249,6 +2453,7 @@
     });
 
     async function loadCommercial() {
+      loadCommercialPlans();
       const res = await fetch('/api/commercial/subscription');
       if (!res.ok) return;
       const { subscription, platformOwner } = await res.json();
@@ -2258,7 +2463,6 @@
       const end = subscription.current_period_end || subscription.trial_ends_at;
       box.innerHTML = `<strong>${statusLabels[subscription.status] || subscription.status}</strong><br>${subscription.status === 'trialing' ? 'Fin de l’essai : ' : 'Fin de période : '}${end ? new Date(end).toLocaleDateString('fr-FR') : '—'}`;
       document.getElementById('cancel-subscription').hidden = !['trialing', 'active'].includes(subscription.status);
-      if (platformOwner) loadPlatformOverview();
       if (!new URLSearchParams(window.location.search).has('order_id')) {
         const pendingResponse = await fetch('/api/commercial/pending-payment');
         if (pendingResponse.ok) {
@@ -2270,6 +2474,27 @@
           }
         }
       }
+    }
+
+    async function loadCommercialPlans() {
+      const response = await fetch('/api/commercial/plans');
+      if (!response.ok) return;
+      const { plans = [] } = await response.json();
+      const money = value => new Intl.NumberFormat('fr-FR').format(Number(value) || 0);
+      document.getElementById('commercial-plan-cards').innerHTML = plans.map(plan => `<article class="plan-card"><span class="badge badge-success">Disponible</span><h3>${escapeHtml(plan.label)}</h3><p class="plan-price">${money(plan.amount_fcfa)} <small>FCFA</small></p><p>Accès pendant ${Number(plan.duration_days)} jours</p>${Number(plan.amount_fcfa) > 0 ? `<button class="btn btn-primary" onclick="startCheckout('${encodeURIComponent(plan.plan_code)}')">Payer avec Wave</button>` : '<button class="btn btn-secondary" disabled>Essai activé après validation</button>'}</article>`).join('');
+      document.getElementById('requested-plan').innerHTML = plans.map(plan => `<option value="${escapeHtml(plan.plan_code)}">${escapeHtml(plan.label)} · ${money(plan.amount_fcfa)} FCFA</option>`).join('');
+    }
+
+    async function requestPlanChange() {
+      const status = document.getElementById('plan-request-status');
+      try {
+        const response = await fetch('/api/commercial/plan-requests', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ planCode: document.getElementById('requested-plan').value, message: document.getElementById('plan-request-message').value }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'La demande n’a pas pu être envoyée.');
+        status.textContent = result.message;
+        document.getElementById('plan-request-message').value = '';
+      } catch (error) { status.textContent = error.message; }
     }
 
     async function startCheckout(plan) {
@@ -2315,34 +2540,6 @@
       showToast(data.message); loadCommercial();
     }
 
-    async function loadPlatformOverview() {
-      const res = await fetch('/api/platform/overview');
-      if (!res.ok) return;
-      const { metrics, companies, payments } = await res.json();
-      document.getElementById('platform-owner-panel').hidden = false;
-      const money = value => `${new Intl.NumberFormat('fr-FR').format(Number(value) || 0)} FCFA`;
-      document.getElementById('platform-metrics').textContent = `Entreprises : ${metrics.companies} · Essais : ${metrics.trials} · Actifs : ${metrics.active} · Suspendus : ${metrics.suspended} · Paiements confirmés : ${metrics.paid_orders} · Chiffre d’affaires brut : ${money(metrics.gross_revenue)} · Remboursé : ${money(metrics.refunded_amount)}`;
-      const labels = { trialing: 'Essai', active: 'Actif', cancel_at_period_end: 'Résiliation prévue', canceled: 'Résilié', expired: 'Expiré', pending_verification: 'E-mail à valider', suspended: 'Suspendu' };
-      document.getElementById('platform-companies').innerHTML = companies.map(c => `<tr><td>${escapeHtml(c.name || '')}</td><td>${escapeHtml(c.email || '—')}</td><td>${escapeHtml(c.plan_code || '—')}</td><td>${escapeHtml(labels[c.status] || c.status || '—')}</td><td>${c.current_period_end || c.trial_ends_at ? new Date(c.current_period_end || c.trial_ends_at).toLocaleDateString('fr-FR') : '—'}</td><td>${c.status ? `<button class="btn btn-secondary" type="button" onclick="platformSubscriptionAction('${encodeURIComponent(c.id)}','${c.status === 'suspended' ? 'reactivate' : 'suspend'}')">${c.status === 'suspended' ? 'Rétablir' : 'Suspendre'}</button>` : '—'}</td></tr>`).join('');
-      const statusLabels = { pending: 'En attente', completed: 'Confirmé', canceled: 'Annulé', failed: 'Échoué', refunded: 'Remboursé' };
-      document.getElementById('platform-payments').innerHTML = payments.map(p => `<tr><td>${escapeHtml(p.company_name || '')}<br><small>${escapeHtml(p.email || '')}</small></td><td>${escapeHtml(p.id)}</td><td>${escapeHtml(p.plan_code)}</td><td>${money(p.amount_fcfa)}</td><td>${escapeHtml(p.provider)}</td><td>${escapeHtml(statusLabels[p.status] || p.status)}</td><td>${p.completed_at || p.created_at ? new Date(p.completed_at || p.created_at).toLocaleDateString('fr-FR') : '—'}</td><td>${p.status === 'completed' && p.provider === 'wave' ? `<button class="btn btn-secondary" type="button" onclick="platformRefund('${encodeURIComponent(p.id)}')">Rembourser</button>` : '—'}</td></tr>`).join('');
-    }
-
-    async function platformSubscriptionAction(companyId, action) {
-      if (!confirm(`Confirmer : ${action === 'suspend' ? 'suspendre' : 'rétablir'} l’accès de cette entreprise ?`)) return;
-      const res = await fetch(`/api/platform/companies/${companyId}/subscription`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) });
-      const data = await res.json();
-      if (!res.ok) return showToast(data.error || 'Action impossible.');
-      showToast(data.message); loadPlatformOverview();
-    }
-
-    async function platformRefund(paymentId) {
-      if (!confirm('Confirmer le remboursement intégral via Wave ?')) return;
-      const res = await fetch(`/api/platform/payments/${paymentId}/refund`, { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) return showToast(data.error || 'Remboursement impossible.');
-      showToast(data.message); loadPlatformOverview();
-    }
     // ==========================================
     // GESTION DU MODE JOUR / NUIT (DARK/LIGHT)
     // ==========================================
@@ -2397,6 +2594,8 @@
       if (tabName === 'entries') loadEntries();
       if (tabName === 'reports') loadReports();
       if (tabName === 'company') loadCompanyForm();
+      if (tabName === 'company') loadCompanyAccountants();
+      if (tabName === 'accounting-cabinet') loadAccountingWorkspace();
     }
 
     function showToast(message, type = 'success') {
@@ -2444,6 +2643,7 @@
     }
 
     async function loadCompanyForm() {
+      document.getElementById('accounting-company-readonly').hidden = isPrimaryCompanyContext;
       try {
         const res = await fetch('/api/company');
         if (res.ok) {
@@ -2458,6 +2658,10 @@
           document.getElementById('company-owner-name').value = comp.owner_name || '';
           document.getElementById('company-owner-phone').value = comp.phone || comp.owner_whatsapp || '';
           document.getElementById('company-tva-rate').value = comp.tva_rate || 18;
+
+          document.querySelectorAll('#company-form input, #company-form select, #company-form button').forEach(control => {
+            control.disabled = !isPrimaryCompanyContext;
+          });
 
           selectRegimeTva(comp.regime_tva || 'non-assujetti');
           updateHeaderCompanyUI(comp);
@@ -2984,6 +3188,7 @@
     let reportsRequestSequence = 0;
     async function loadReports() {
       const requestSequence = ++reportsRequestSequence;
+      if (!enabledPlatformFeatures.has('advanced_reports')) return;
       try {
         const yearSelect = document.getElementById('report-year');
         if (yearSelect && !yearSelect.options.length) {
@@ -3003,20 +3208,20 @@
         const [resBal, resInc, resSheet] = await Promise.all([
           fetch(`/api/reports/trial-balance?${params}`, { cache: 'no-store' }),
           fetch(`/api/reports/income-statement?${params}`, { cache: 'no-store' }),
-          fetch(`/api/reports/balance-sheet?as_of=${end}`, { cache: 'no-store' })
+          enabledPlatformFeatures.has('annual_statements') ? fetch(`/api/reports/balance-sheet?as_of=${end}`, { cache: 'no-store' }) : Promise.resolve(null)
         ]);
         if (requestSequence !== reportsRequestSequence) return;
-        const failedResponse = [resBal, resInc, resSheet].find(response => !response.ok);
+        const failedResponse = [resBal, resInc, resSheet].filter(Boolean).find(response => !response.ok);
         if (failedResponse) {
           let reason = `Le serveur a répondu ${failedResponse.status}.`;
           try { reason = (await failedResponse.json()).error || reason; } catch {}
           throw new Error(reason);
         }
-        const [bal, income, sheet] = await Promise.all([resBal.json(), resInc.json(), resSheet.json()]);
+        const [bal, income, sheet] = await Promise.all([resBal.json(), resInc.json(), resSheet ? resSheet.json() : Promise.resolve(null)]);
         if (requestSequence !== reportsRequestSequence) return;
         renderTrialBalance(bal);
         renderIncomeStatement(income);
-        renderBalanceSheet(sheet, end);
+        if (sheet) renderBalanceSheet(sheet, end);
       } catch (err) {
         if (requestSequence !== reportsRequestSequence) return;
         console.error('Erreur chargement rapports :', err);

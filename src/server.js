@@ -14,13 +14,16 @@ import { AccountingEngine } from './accounting-engine.js';
 import { processWithAiFallback } from './ai-fallback.js';
 import {
   authenticateAccount,
+  createPasswordResetRequest,
   createVerificationToken,
   createSession,
   findSession,
   getSessionToken,
   registerAccount,
   revokeSession,
+  resetPasswordWithToken,
   sessionCookie,
+  tokenHash,
   verifyEmailToken
 } from './auth.js';
 import { getRows, getRow, query, withTransaction } from './postgres-db.js';
@@ -99,6 +102,22 @@ export function createApp(customDb) {
     next();
   }
 
+  function passwordResetRequestRateLimiter(req, res, next) {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `password-reset-request:${ip}`;
+    const now = Date.now();
+    const entry = rateLimitMap.get(key);
+    if (!entry || now > entry.resetAt) {
+      rateLimitMap.set(key, { count: 1, resetAt: now + 60 * 1000 });
+      return next();
+    }
+    if (entry.count >= 5) {
+      return res.status(429).json({ error: 'Trop de demandes de réinitialisation. Réessayez dans une minute.' });
+    }
+    entry.count++;
+    return next();
+  }
+
   // Nettoyage toutes les 5 minutes des entrées expirées
   setInterval(() => {
     const now = Date.now();
@@ -121,6 +140,9 @@ export function createApp(customDb) {
   app.get('/conditions-utilisation.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/conditions-utilisation.html')));
   app.get('/politique-confidentialite.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/politique-confidentialite.html')));
   app.get('/confirmation-compte.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/confirmation-compte.html')));
+  app.get('/reset-password.html', (req, res) => res.sendFile(path.resolve(__dirname, '../public/reset-password.html')));
+  // URL réservée à l’équipe plateforme; les données restent protégées par l’API.
+  app.get('/diwaane', (req, res) => res.sendFile(path.resolve(__dirname, '../public/diwaane.html')));
 
   // GET /api/health
   app.get('/api/health', (req, res) => {
@@ -155,6 +177,57 @@ export function createApp(customDb) {
       return { ok: false, status: 0, reason: 'network_error' };
     }
   }
+
+  async function sendPasswordResetEmail(email, resetUrl) {
+    if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) return { ok: false, status: 0, reason: 'configuration_missing' };
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: process.env.EMAIL_FROM, to: [email], subject: 'Réinitialisez votre mot de passe NAFA',
+          html: `<p>Bonjour,</p><p>Une demande de réinitialisation du mot de passe de votre compte NAFA a été reçue.</p><p><a href="${resetUrl}">Choisir un nouveau mot de passe</a></p><p>Ce lien expire dans une heure et ne peut être utilisé qu’une seule fois. Si vous n’êtes pas à l’origine de cette demande, ignorez ce message.</p>` })
+      });
+      if (response.ok) return { ok: true, status: response.status };
+      const body = await response.json().catch(() => ({}));
+      const providerError = body?.name || body?.error?.name || 'ResendError';
+      console.error('Resend rejected password reset email:', { status: response.status, error: providerError });
+      return { ok: false, status: response.status, reason: providerError };
+    } catch (error) {
+      console.error('Resend password reset request failed:', error.message);
+      return { ok: false, status: 0, reason: 'network_error' };
+    }
+  }
+
+  app.post('/api/auth/forgot-password', passwordResetRequestRateLimiter, async (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      return res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    }
+    const reset = await createPasswordResetRequest(db, email);
+    let developmentResetUrl;
+    if (reset) {
+      const baseUrl = (process.env.APP_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+      const resetUrl = `${baseUrl}/reset-password.html?token=${encodeURIComponent(reset.token)}`;
+      const result = await sendPasswordResetEmail(reset.email, resetUrl);
+      if (!result.ok && process.env.NODE_ENV === 'production') {
+        console.error('Password reset email unavailable for a valid request:', result.reason);
+      }
+      if (process.env.NODE_ENV !== 'production') developmentResetUrl = resetUrl;
+    }
+    return res.status(202).json({
+      message: 'Si un compte confirmé correspond à cette adresse, un lien de réinitialisation vient de lui être envoyé.',
+      ...(developmentResetUrl ? { developmentResetUrl } : {})
+    });
+  });
+
+  app.post('/api/auth/reset-password', rateLimiter, async (req, res) => {
+    try {
+      const reset = await resetPasswordWithToken(db, req.body?.token, req.body?.password);
+      if (!reset) return res.status(400).json({ error: 'Ce lien est invalide, expiré ou déjà utilisé. Demandez un nouveau lien.' });
+      return res.json({ message: 'Mot de passe modifié. Toutes les sessions ouvertes ont été déconnectées.' });
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+  });
 
   app.post('/api/auth/register', rateLimiter, async (req, res) => {
     try {
@@ -224,14 +297,20 @@ export function createApp(customDb) {
   });
 
   app.use('/api', async (req, res, next) => {
-    if (req.path === '/health' || req.path === '/auth/login' || req.path === '/auth/register' || req.path === '/auth/resend-verification' || req.path === '/auth/verify-email') return next();
+    if (req.path === '/health' || req.path === '/auth/login' || req.path === '/auth/register' ||
+        req.path === '/auth/resend-verification' || req.path === '/auth/verify-email' ||
+        req.path === '/auth/forgot-password' || req.path === '/auth/reset-password') return next();
     const session = await findSession(db, getSessionToken(req));
     if (!session) return res.status(401).json({ error: 'Authentification requise.' });
     req.auth = session;
     const periodEnd = session.current_period_end || session.trial_ends_at;
     const expired = ['pending_verification', 'canceled', 'expired', 'suspended'].includes(session.subscription_status) ||
       (['trialing', 'cancel_at_period_end'].includes(session.subscription_status) && periodEnd && new Date(periodEnd) <= new Date());
-    if (expired && !req.path.startsWith('/commercial/') && !req.path.startsWith('/platform/') && !['/auth/me', '/auth/logout'].includes(req.path)) {
+    if (req.path.startsWith('/commercial/') && !session.is_primary_company) {
+      return res.status(403).json({ error: 'La gestion de l’abonnement est réservée au dirigeant de l’entreprise.' });
+    }
+    if (expired && !req.path.startsWith('/commercial/') && !req.path.startsWith('/platform/') &&
+        !req.path.startsWith('/accounting/') && !['/auth/me', '/auth/logout'].includes(req.path)) {
       return res.status(402).json({ error: 'Votre période d’essai ou d’abonnement est terminée.', code: 'SUBSCRIPTION_REQUIRED' });
     }
     return next();
@@ -240,25 +319,149 @@ export function createApp(customDb) {
   app.get('/api/auth/me', (req, res) => {
     res.json({
       user: { id: req.auth.user_id, email: req.auth.email, name: req.auth.name, role: req.auth.role },
-      company: { id: req.auth.company_id, name: req.auth.company_name }
+      company: { id: req.auth.company_id, name: req.auth.company_name },
+      primaryCompanyId: req.auth.primary_company_id,
+      isPrimaryCompany: req.auth.is_primary_company
     });
+  });
+
+  app.get('/api/accounting/companies', async (req, res) => {
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.primary_company_id, 'multi_company')) {
+      const primary = await getRow(db, 'SELECT id, name, country, TRUE AS is_primary FROM companies WHERE id=?', [req.auth.primary_company_id]);
+      return res.json({ companies: primary ? [primary] : [], activeCompanyId: req.auth.company_id });
+    }
+    const companies = await getRows(db, `
+      SELECT c.id, c.name, c.country, (c.id = ?) AS is_primary
+      FROM companies c
+      WHERE c.id = ? OR EXISTS (
+        SELECT 1 FROM accountant_company_access aca
+        WHERE aca.company_id = c.id AND aca.accountant_user_id = ? AND aca.status = 'active'
+      ) AND COALESCE((SELECT fug.enabled FROM platform_user_feature_grants fug
+        WHERE fug.user_id=? AND fug.feature_key='cabinet_access'),
+        (SELECT cfg.enabled FROM platform_feature_grants cfg WHERE cfg.company_id=c.id AND cfg.feature_key='cabinet_access'), FALSE)
+      ORDER BY is_primary DESC, c.name ASC
+    `, [req.auth.primary_company_id, req.auth.primary_company_id, req.auth.user_id, req.auth.user_id]);
+    return res.json({ companies, activeCompanyId: req.auth.company_id });
+  });
+
+  app.post('/api/accounting/active-company', async (req, res) => {
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.primary_company_id, 'multi_company')) {
+      return res.status(403).json({ error: 'Le changement de dossier doit être autorisé par l’équipe plateforme.' });
+    }
+    const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : '';
+    if (!companyId || companyId.length > 160) return res.status(400).json({ error: 'Entreprise invalide.' });
+    const allowed = await getRow(db, `
+      SELECT c.id, c.name FROM companies c
+      WHERE c.id = ? AND (c.id = ? OR EXISTS (
+        SELECT 1 FROM accountant_company_access aca
+        WHERE aca.company_id = c.id AND aca.accountant_user_id = ? AND aca.status = 'active'
+      ) AND COALESCE((SELECT fug.enabled FROM platform_user_feature_grants fug
+        WHERE fug.user_id=? AND fug.feature_key='cabinet_access'),
+        (SELECT cfg.enabled FROM platform_feature_grants cfg WHERE cfg.company_id=c.id AND cfg.feature_key='cabinet_access'), FALSE))
+    `, [companyId, req.auth.primary_company_id, req.auth.user_id, req.auth.user_id]);
+    if (!allowed) return res.status(403).json({ error: 'Cette entreprise ne vous a pas donné accès à son dossier.' });
+    await query(db, 'UPDATE auth_sessions SET selected_company_id = ? WHERE token_hash = ?',
+      [companyId === req.auth.primary_company_id ? null : companyId, tokenHash(getSessionToken(req))]);
+    return res.json({ company: allowed });
+  });
+
+  app.get('/api/company/accountants', async (req, res) => {
+    if (req.auth.role !== 'owner') {
+      return res.status(403).json({ error: 'Seul le dirigeant peut gérer les accès du cabinet.' });
+    }
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.primary_company_id, 'cabinet_access')) {
+      return res.status(403).json({ error: 'La gestion des accès du cabinet doit être autorisée par l’équipe plateforme.' });
+    }
+    const accountants = await getRows(db, `
+      SELECT u.id, u.name, u.email, aca.status, aca.created_at, aca.revoked_at
+      FROM accountant_company_access aca JOIN users u ON u.id = aca.accountant_user_id
+      WHERE aca.company_id = ? ORDER BY aca.created_at DESC
+    `, [req.auth.primary_company_id]);
+    return res.json({ accountants });
+  });
+
+  app.post('/api/company/accountants', async (req, res) => {
+    if (req.auth.role !== 'owner') {
+      return res.status(403).json({ error: 'Seul le dirigeant peut autoriser un expert-comptable.' });
+    }
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.primary_company_id, 'cabinet_access')) {
+      return res.status(403).json({ error: 'La gestion des accès du cabinet doit être autorisée par l’équipe plateforme.' });
+    }
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      return res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    }
+    const accountant = await getRow(db, 'SELECT id, company_id, email_verified FROM users WHERE email = ?', [email]);
+    if (!accountant) return res.status(404).json({ error: 'Aucun compte NAFA ne correspond à cet e-mail. Demandez à l’expert de créer son compte avant l’invitation.' });
+    if (!accountant.email_verified) return res.status(409).json({ error: 'L’adresse e-mail de ce compte NAFA doit d’abord être confirmée.' });
+    if (accountant.company_id === req.auth.primary_company_id) {
+      return res.status(400).json({ error: 'Cette personne appartient déjà à votre entreprise.' });
+    }
+    await query(db, `INSERT INTO accountant_company_access
+      (company_id, accountant_user_id, granted_by_user_id, status, revoked_at)
+      VALUES (?, ?, ?, 'active', NULL)
+      ON CONFLICT (company_id, accountant_user_id) DO UPDATE
+      SET granted_by_user_id = EXCLUDED.granted_by_user_id, status = 'active', revoked_at = NULL, created_at = NOW()`,
+    [req.auth.primary_company_id, accountant.id, req.auth.user_id]);
+    for (const featureKey of ['cabinet_access', 'multi_company']) await query(db, `INSERT INTO platform_user_feature_grants
+      (user_id, feature_key, enabled, granted_by_email) VALUES (?, ?, TRUE, ?)
+      ON CONFLICT (user_id, feature_key) DO UPDATE SET enabled=TRUE, granted_by_email=EXCLUDED.granted_by_email, updated_at=NOW()`,
+    [accountant.id, featureKey, req.auth.email]);
+    return res.status(201).json({ message: `Accès accordé à ${email}.`, accountant: { id: accountant.id, email } });
+  });
+
+  app.delete('/api/company/accountants/:userId', async (req, res) => {
+    if (!req.auth.is_primary_company || req.auth.role !== 'owner') {
+      return res.status(403).json({ error: 'Seul le dirigeant peut retirer un accès.' });
+    }
+    const result = await query(db, `UPDATE accountant_company_access
+      SET status = 'revoked', revoked_at = NOW()
+      WHERE company_id = ? AND accountant_user_id = ? AND status = 'active'`,
+    [req.auth.primary_company_id, req.params.userId]);
+    if (!result.rowCount) return res.status(404).json({ error: 'Accès actif introuvable.' });
+    await query(db, `UPDATE auth_sessions SET selected_company_id = NULL
+      WHERE user_id = ? AND selected_company_id = ?`, [req.params.userId, req.auth.primary_company_id]);
+    return res.json({ message: 'Accès révoqué.' });
   });
 
   app.get('/api/commercial/subscription', async (req, res) => {
     const subscription = await getRow(db, `SELECT plan_code, status, trial_started_at, trial_ends_at,
       current_period_end, canceled_at FROM company_subscriptions WHERE company_id=?`, [req.auth.company_id]);
-    return res.json({ subscription, platformOwner: Boolean(process.env.PLATFORM_OWNER_EMAIL &&
-      req.auth.email?.toLowerCase() === process.env.PLATFORM_OWNER_EMAIL.trim().toLowerCase()) });
+    return res.json({ subscription });
   });
 
-  const commercialPlans = {
-    mensuel: { label: 'NAFA Mensuel', amount: 5000, days: 30 },
-    annuel: { label: 'NAFA Annuel', amount: 50000, days: 365 }
-  };
+  app.get('/api/commercial/plans', async (req, res) => {
+    const plans = await getRows(db, 'SELECT plan_code, label, amount_fcfa, duration_days FROM platform_plans WHERE enabled=TRUE ORDER BY amount_fcfa, plan_code');
+    return res.json({ plans });
+  });
+
+  app.get('/api/commercial/features', async (req, res) => {
+    const grants = await getRows(db, `SELECT fg.feature_key FROM platform_feature_grants fg
+      WHERE fg.company_id=? AND fg.enabled=TRUE AND NOT EXISTS (
+        SELECT 1 FROM platform_user_feature_grants ug WHERE ug.user_id=? AND ug.feature_key=fg.feature_key)
+      UNION SELECT feature_key FROM platform_user_feature_grants WHERE user_id=? AND enabled=TRUE`,
+    [req.auth.company_id, req.auth.user_id, req.auth.user_id]);
+    return res.json({ features: grants.map(item => item.feature_key) });
+  });
+
+  app.post('/api/commercial/plan-requests', rateLimiter, async (req, res) => {
+    if (!req.auth.is_primary_company || req.auth.role !== 'owner') return res.status(403).json({ error: 'Seul le dirigeant peut demander un changement d’offre.' });
+    const planCode = typeof req.body?.planCode === 'string' ? req.body.planCode : '';
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 500) : '';
+    const plan = await getRow(db, 'SELECT plan_code FROM platform_plans WHERE plan_code=? AND enabled=TRUE', [planCode]);
+    if (!plan) return res.status(400).json({ error: 'Offre indisponible.' });
+    const pending = await getRow(db, `SELECT id FROM platform_plan_change_requests WHERE company_id=? AND status='pending'`, [req.auth.primary_company_id]);
+    if (pending) return res.status(409).json({ error: 'Une demande est déjà en attente pour votre entreprise.' });
+    const requestId = randomUUID();
+    await query(db, `INSERT INTO platform_plan_change_requests (id, company_id, requested_by_user_id, requested_plan_code, message)
+      VALUES (?, ?, ?, ?, ?)`, [requestId, req.auth.primary_company_id, req.auth.user_id, planCode, message]);
+    await auditPlatformAction(req.auth.email, req.auth.primary_company_id, 'plan_request.created', { requestId, planCode });
+    return res.status(201).json({ message: 'Votre demande a été transmise à l’équipe NAFA.' });
+  });
 
   app.post('/api/commercial/checkout', rateLimiter, async (req, res) => {
-    const plan = commercialPlans[req.body?.plan];
-    if (!plan) return res.status(400).json({ error: 'Formule inconnue.' });
+    const plan = await getRow(db, 'SELECT plan_code AS code, label, amount_fcfa AS amount, duration_days AS days FROM platform_plans WHERE plan_code=? AND enabled=TRUE', [req.body?.plan]);
+    if (!plan || plan.amount <= 0) return res.status(400).json({ error: 'Formule payante indisponible.' });
     const waveKey = process.env.WAVE_API_KEY;
     if (!waveKey) return res.status(503).json({ error: 'Le paiement Wave Business n’est pas encore configuré. Contactez NAFA.' });
     const baseUrl = (process.env.APP_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
@@ -289,8 +492,8 @@ export function createApp(customDb) {
   app.post('/api/commercial/confirm-payment', async (req, res) => {
     const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId : '';
     if (!orderId || orderId.length > 80) return res.status(400).json({ error: 'Référence de paiement invalide.' });
-    const order = await getRow(db, `SELECT id, plan_code, amount_fcfa, status FROM commercial_payment_orders
-      WHERE id=? AND company_id=? AND provider='wave'`, [orderId, req.auth.company_id]);
+    const order = await getRow(db, `SELECT po.id, po.plan_code, po.amount_fcfa, po.status, p.duration_days FROM commercial_payment_orders po
+      JOIN platform_plans p ON p.plan_code=po.plan_code WHERE po.id=? AND po.company_id=? AND po.provider='wave'`, [orderId, req.auth.company_id]);
     if (!order) return res.status(404).json({ error: 'Paiement introuvable pour cette entreprise.' });
     if (order.status === 'completed') return res.json({ status: 'completed', message: 'Abonnement déjà activé.' });
     try {
@@ -310,7 +513,7 @@ export function createApp(customDb) {
         const locked = await getRow(tx, `SELECT status FROM commercial_payment_orders WHERE id=? AND company_id=? FOR UPDATE`, [order.id, req.auth.company_id]);
         if (!locked || locked.status === 'completed') return;
         await query(tx, `UPDATE commercial_payment_orders SET status='completed', completed_at=NOW() WHERE id=?`, [order.id]);
-        const days = order.plan_code === 'annuel' ? 365 : 30;
+        const days = Number(order.duration_days);
         await query(tx, `INSERT INTO company_subscriptions (company_id, plan_code, status, current_period_end, canceled_at)
           VALUES (?, ?, 'active', NOW()+(? * INTERVAL '1 day'), NULL)
           ON CONFLICT (company_id) DO UPDATE SET plan_code=EXCLUDED.plan_code, status='active',
@@ -343,17 +546,27 @@ export function createApp(customDb) {
     return res.json({ message: 'Résiliation programmée à la fin de la période en cours.', endsAt: end });
   });
 
-  const isPlatformOwner = req => Boolean(process.env.PLATFORM_OWNER_EMAIL && req.auth.email?.trim().toLowerCase() === process.env.PLATFORM_OWNER_EMAIL.trim().toLowerCase());
+  const platformAdminEmails = () => [...new Set([
+    process.env.PLATFORM_OWNER_EMAIL || '',
+    ...(process.env.PLATFORM_ADMIN_EMAILS || '').split(',')
+  ].map(email => email.trim().toLowerCase()).filter(Boolean))];
+  const isPlatformAdmin = req => platformAdminEmails().includes(req.auth.email?.trim().toLowerCase());
+  async function hasPlatformFeature(userId, companyId, featureKey) {
+    const userOverride = await getRow(db, 'SELECT enabled FROM platform_user_feature_grants WHERE user_id=? AND feature_key=?', [userId, featureKey]);
+    if (userOverride) return userOverride.enabled === true;
+    return Boolean(await getRow(db, 'SELECT 1 FROM platform_feature_grants WHERE company_id=? AND feature_key=? AND enabled=TRUE', [companyId, featureKey]));
+  }
   const auditPlatformAction = (actorEmail, companyId, action, details = {}) => query(db,
     `INSERT INTO platform_audit_log (id, actor_email, company_id, action, details_json) VALUES (?, ?, ?, ?, ?::jsonb)`,
     [randomUUID(), actorEmail, companyId, action, JSON.stringify(details)]);
 
   app.get('/api/platform/overview', async (req, res) => {
-    if (!isPlatformOwner(req)) {
+    if (!isPlatformAdmin(req)) {
       return res.status(403).json({ error: 'Accès réservé au propriétaire de la plateforme.' });
     }
     const metrics = await getRow(db, `SELECT
       (SELECT COUNT(*)::int FROM companies) AS companies,
+      (SELECT COUNT(*)::int FROM users) AS users,
       (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='trialing' AND trial_ends_at>NOW()) AS trials,
       (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='active') AS active,
       (SELECT COUNT(*)::int FROM company_subscriptions WHERE status='cancel_at_period_end') AS canceling,
@@ -372,11 +585,29 @@ export function createApp(customDb) {
       FROM commercial_payment_orders po JOIN companies c ON c.id=po.company_id
       LEFT JOIN users u ON u.company_id=c.id AND u.role='owner'
       ORDER BY po.created_at DESC LIMIT 200`);
-    return res.json({ metrics, companies, payments });
+    const users = await getRows(db, `SELECT u.id, u.name, u.email, u.email_verified, u.role, u.account_status, u.created_at,
+      c.id AS company_id, c.name AS company_name FROM users u JOIN companies c ON c.id=u.company_id
+      ORDER BY u.created_at DESC LIMIT 500`);
+    const plans = await getRows(db, 'SELECT plan_code, label, amount_fcfa, duration_days, enabled, updated_at FROM platform_plans ORDER BY amount_fcfa, plan_code');
+    const changeRequests = await getRows(db, `SELECT r.id, r.requested_plan_code, r.message, r.status, r.created_at,
+      r.reviewed_at, r.review_note, c.id AS company_id, c.name AS company_name, u.email, u.name AS requested_by_name,
+      p.label AS requested_plan_label, p.amount_fcfa FROM platform_plan_change_requests r
+      JOIN companies c ON c.id=r.company_id JOIN users u ON u.id=r.requested_by_user_id
+      JOIN platform_plans p ON p.plan_code=r.requested_plan_code ORDER BY r.created_at DESC LIMIT 300`);
+    const featureGrants = await getRows(db, `SELECT fg.company_id, fg.feature_key, fg.enabled, fg.updated_at, c.name AS company_name
+      FROM platform_feature_grants fg JOIN companies c ON c.id=fg.company_id ORDER BY c.name, fg.feature_key`);
+    const userFeatureGrants = await getRows(db, `SELECT g.user_id, g.feature_key, g.enabled, g.updated_at, u.email, u.name
+      FROM platform_user_feature_grants g JOIN users u ON u.id=g.user_id ORDER BY u.email, g.feature_key`);
+    const companyAccess = await getRows(db, `SELECT a.company_id, a.accountant_user_id AS user_id, a.status, c.name AS company_name,
+      u.email, u.name FROM accountant_company_access a JOIN companies c ON c.id=a.company_id
+      JOIN users u ON u.id=a.accountant_user_id ORDER BY a.created_at DESC LIMIT 500`);
+    const auditLog = await getRows(db, `SELECT a.id, a.actor_email, a.action, a.details_json, a.created_at, c.name AS company_name
+      FROM platform_audit_log a LEFT JOIN companies c ON c.id=a.company_id ORDER BY a.created_at DESC LIMIT 100`);
+    return res.json({ metrics, companies, payments, users, plans, changeRequests, featureGrants, userFeatureGrants, companyAccess, auditLog });
   });
 
   app.post('/api/platform/companies/:companyId/subscription', async (req, res) => {
-    if (!isPlatformOwner(req)) return res.status(403).json({ error: 'Accès réservé au propriétaire de la plateforme.' });
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const { companyId } = req.params;
     const action = req.body?.action;
     if (!['suspend', 'reactivate'].includes(action)) return res.status(400).json({ error: 'Action inconnue.' });
@@ -397,7 +628,7 @@ export function createApp(customDb) {
   });
 
   app.post('/api/platform/payments/:paymentId/refund', async (req, res) => {
-    if (!isPlatformOwner(req)) return res.status(403).json({ error: 'Accès réservé au propriétaire de la plateforme.' });
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
     const order = await getRow(db, `SELECT id, company_id, provider, provider_token, status, amount_fcfa FROM commercial_payment_orders WHERE id=?`, [req.params.paymentId]);
     if (!order) return res.status(404).json({ error: 'Paiement introuvable.' });
     if (order.provider !== 'wave') return res.status(409).json({ error: 'Remboursement API disponible uniquement pour Wave.' });
@@ -423,6 +654,134 @@ export function createApp(customDb) {
     }
   });
 
+  app.put('/api/platform/plans/:planCode', async (req, res) => {
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const { label, amountFcfa, durationDays, enabled } = req.body || {};
+    const amount = Number(amountFcfa), days = Number(durationDays);
+    if (!['essai', 'mensuel', 'annuel'].includes(req.params.planCode) || typeof label !== 'string' || !label.trim() ||
+        !Number.isInteger(amount) || amount < 0 || amount > 100000000 || !Number.isInteger(days) || days < 1 || days > 3660 || typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'Paramètres de formule invalides.' });
+    }
+    await query(db, 'UPDATE platform_plans SET label=?, amount_fcfa=?, duration_days=?, enabled=?, updated_at=NOW() WHERE plan_code=?',
+      [label.trim().slice(0, 80), amount, days, enabled, req.params.planCode]);
+    await auditPlatformAction(req.auth.email, null, 'plan.update', { planCode: req.params.planCode, label: label.trim(), amountFcfa: amount, durationDays: days, enabled });
+    return res.json({ message: 'Formule mise à jour.' });
+  });
+
+  app.post('/api/platform/plan-requests/:requestId/review', async (req, res) => {
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const decision = req.body?.decision;
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
+    if (!['approve', 'reject'].includes(decision)) return res.status(400).json({ error: 'Décision invalide.' });
+    const result = await withTransaction(db, async tx => {
+      const request = await getRow(tx, `SELECT id, company_id, requested_plan_code, status FROM platform_plan_change_requests
+        WHERE id=? FOR UPDATE`, [req.params.requestId]);
+      if (!request) return { status: 404, error: 'Demande introuvable.' };
+      if (request.status !== 'pending') return { status: 409, error: 'Cette demande a déjà été traitée.' };
+      if (decision === 'approve') {
+        const plan = await getRow(tx, 'SELECT duration_days FROM platform_plans WHERE plan_code=? AND enabled=TRUE', [request.requested_plan_code]);
+        if (!plan) return { status: 409, error: 'Cette formule est désactivée.' };
+        await query(tx, `INSERT INTO company_subscriptions (company_id, plan_code, status, current_period_end, canceled_at)
+          VALUES (?, ?, 'active', NOW() + (? * INTERVAL '1 day'), NULL)
+          ON CONFLICT (company_id) DO UPDATE SET plan_code=EXCLUDED.plan_code, status='active',
+          current_period_end=EXCLUDED.current_period_end, canceled_at=NULL, suspended_at=NULL,
+          status_before_suspension=NULL, updated_at=NOW()`, [request.company_id, request.requested_plan_code, plan.duration_days]);
+      }
+      await query(tx, `UPDATE platform_plan_change_requests SET status=?, reviewed_by_email=?, review_note=?, reviewed_at=NOW() WHERE id=?`,
+        [decision === 'approve' ? 'approved' : 'rejected', req.auth.email, note, request.id]);
+      return { companyId: request.company_id };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    await auditPlatformAction(req.auth.email, result.companyId, `plan_request.${decision}`, { requestId: req.params.requestId, note });
+    return res.json({ message: decision === 'approve' ? 'Demande approuvée et offre activée.' : 'Demande refusée.' });
+  });
+
+  app.post('/api/platform/users/:userId/companies', async (req, res) => {
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const companyIds = Array.isArray(req.body?.companyIds) ? [...new Set(req.body.companyIds.filter(id => typeof id === 'string' && id.length <= 160))].slice(0, 100) : [];
+    const user = await getRow(db, 'SELECT id, company_id FROM users WHERE id=?', [req.params.userId]);
+    if (!user) return res.status(404).json({ error: 'Utilisateur introuvable.' });
+    const selected = companyIds.filter(id => id !== user.company_id);
+    if (!selected.length) return res.status(400).json({ error: 'Sélectionnez au moins une entreprise cliente.' });
+    const companies = await getRows(db, 'SELECT id FROM companies WHERE id = ANY(?::text[])', [selected]);
+    if (companies.length !== selected.length) return res.status(400).json({ error: 'Une entreprise sélectionnée est introuvable.' });
+    await withTransaction(db, async tx => {
+      for (const companyId of selected) await query(tx, `INSERT INTO accountant_company_access
+        (company_id, accountant_user_id, granted_by_user_id, status, revoked_at) VALUES (?, ?, ?, 'active', NULL)
+        ON CONFLICT (company_id, accountant_user_id) DO UPDATE SET granted_by_user_id=EXCLUDED.granted_by_user_id,
+        status='active', revoked_at=NULL, created_at=NOW()`, [companyId, user.id, user.id]);
+      for (const featureKey of ['cabinet_access', 'multi_company']) await query(tx, `INSERT INTO platform_user_feature_grants
+        (user_id, feature_key, enabled, granted_by_email) VALUES (?, ?, TRUE, ?)
+        ON CONFLICT (user_id, feature_key) DO UPDATE SET enabled=TRUE, granted_by_email=EXCLUDED.granted_by_email, updated_at=NOW()`,
+      [user.id, featureKey, req.auth.email]);
+    });
+    await auditPlatformAction(req.auth.email, null, 'user.company_access.grant', { userId: user.id, companyIds: selected });
+    return res.json({ message: `Accès accordé à ${selected.length} entreprise(s).` });
+  });
+
+  app.delete('/api/platform/users/:userId/companies/:companyId', async (req, res) => {
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const result = await query(db, `UPDATE accountant_company_access SET status='revoked', revoked_at=NOW()
+      WHERE accountant_user_id=? AND company_id=? AND status='active'`, [req.params.userId, req.params.companyId]);
+    if (!result.rowCount) return res.status(404).json({ error: 'Accès actif introuvable.' });
+    await query(db, `UPDATE auth_sessions SET selected_company_id=NULL WHERE user_id=? AND selected_company_id=?`,
+      [req.params.userId, req.params.companyId]);
+    await auditPlatformAction(req.auth.email, req.params.companyId, 'user.company_access.revoke', { userId: req.params.userId });
+    return res.json({ message: 'Accès entreprise révoqué.' });
+  });
+
+  app.put('/api/platform/users/:userId/status', async (req, res) => {
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const status = req.body?.status;
+    if (!['active', 'suspended'].includes(status)) return res.status(400).json({ error: 'État de compte invalide.' });
+    const user = await getRow(db, 'SELECT id FROM users WHERE id=?', [req.params.userId]);
+    if (!user) return res.status(404).json({ error: 'Utilisateur introuvable.' });
+    await query(db, 'UPDATE users SET account_status=? WHERE id=?', [status, user.id]);
+    if (status === 'suspended') await query(db, 'DELETE FROM auth_sessions WHERE user_id=?', [user.id]);
+    await auditPlatformAction(req.auth.email, null, 'user.status.update', { userId: user.id, status });
+    return res.json({ message: status === 'suspended' ? 'Compte suspendu et sessions révoquées.' : 'Compte réactivé.' });
+  });
+
+  app.put('/api/platform/companies/:companyId/features/:featureKey', async (req, res) => {
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const featureKey = req.params.featureKey;
+    const allowedFeatures = new Set(['advanced_reports', 'sage_export', 'ai_assistant', 'multi_company', 'cabinet_access', 'annual_statements']);
+    if (!allowedFeatures.has(featureKey) || typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Autorisation fonctionnelle invalide.' });
+    const company = await getRow(db, 'SELECT id FROM companies WHERE id=?', [req.params.companyId]);
+    if (!company) return res.status(404).json({ error: 'Entreprise introuvable.' });
+    if (req.body.enabled) {
+      await query(db, `INSERT INTO platform_feature_grants (company_id, feature_key, enabled, granted_by_email)
+        VALUES (?, ?, TRUE, ?) ON CONFLICT (company_id, feature_key) DO UPDATE
+        SET enabled=TRUE, granted_by_email=EXCLUDED.granted_by_email, updated_at=NOW()`, [company.id, featureKey, req.auth.email]);
+    } else {
+      await query(db, `INSERT INTO platform_feature_grants (company_id, feature_key, enabled, granted_by_email)
+        VALUES (?, ?, FALSE, ?) ON CONFLICT (company_id, feature_key) DO UPDATE
+        SET enabled=FALSE, granted_by_email=EXCLUDED.granted_by_email, updated_at=NOW()`, [company.id, featureKey, req.auth.email]);
+    }
+    await auditPlatformAction(req.auth.email, company.id, 'feature.visibility.update', { featureKey, enabled: req.body.enabled });
+    return res.json({ message: req.body.enabled ? 'Fonctionnalité accordée.' : 'Autorisation retirée.' });
+  });
+
+  app.put('/api/platform/users/:userId/features/:featureKey', async (req, res) => {
+    if (!isPlatformAdmin(req)) return res.status(403).json({ error: 'Accès réservé à l’équipe plateforme.' });
+    const featureKey = req.params.featureKey;
+    const allowedFeatures = new Set(['advanced_reports', 'sage_export', 'ai_assistant', 'multi_company', 'cabinet_access', 'annual_statements']);
+    if (!allowedFeatures.has(featureKey) || typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Autorisation fonctionnelle invalide.' });
+    const user = await getRow(db, 'SELECT id FROM users WHERE id=?', [req.params.userId]);
+    if (!user) return res.status(404).json({ error: 'Utilisateur introuvable.' });
+    if (req.body.enabled) {
+      await query(db, `INSERT INTO platform_user_feature_grants (user_id, feature_key, enabled, granted_by_email)
+        VALUES (?, ?, TRUE, ?) ON CONFLICT (user_id, feature_key) DO UPDATE
+        SET enabled=TRUE, granted_by_email=EXCLUDED.granted_by_email, updated_at=NOW()`, [user.id, featureKey, req.auth.email]);
+    } else {
+      await query(db, `INSERT INTO platform_user_feature_grants (user_id, feature_key, enabled, granted_by_email)
+        VALUES (?, ?, FALSE, ?) ON CONFLICT (user_id, feature_key) DO UPDATE
+        SET enabled=FALSE, granted_by_email=EXCLUDED.granted_by_email, updated_at=NOW()`, [user.id, featureKey, req.auth.email]);
+    }
+    await auditPlatformAction(req.auth.email, null, 'user.feature_visibility.update', { userId: user.id, featureKey, enabled: req.body.enabled });
+    return res.json({ message: req.body.enabled ? 'Fonctionnalité accordée à l’utilisateur.' : 'Autorisation utilisateur retirée.' });
+  });
+
   // GET /api/company - Informations de l'entreprise et gérant
   app.get('/api/company', async (req, res) => {
     try {
@@ -439,6 +798,9 @@ export function createApp(customDb) {
   // PUT / POST /api/company - Mise à jour des informations et du régime TVA
   const handleUpdateCompany = async (req, res) => {
     try {
+      if (!req.auth.is_primary_company || req.auth.role !== 'owner') {
+        return res.status(403).json({ error: 'Seul le dirigeant peut modifier les informations légales de cette entreprise.' });
+      }
       const data = req.body || {};
       if (!data.name || !String(data.name).trim()) {
         return res.status(400).json({ error: "Le nom de l'entreprise est obligatoire" });
@@ -604,6 +966,9 @@ export function createApp(customDb) {
   // POST /api/messages
   // Body: { message }
   app.post('/api/messages', rateLimiter, async (req, res) => {
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.company_id, 'ai_assistant')) {
+      return res.status(403).json({ error: 'L’assistant IA doit être autorisé par l’équipe plateforme.' });
+    }
     const { message } = req.body || {};
 
     if (!message || typeof message !== 'string' || !message.trim()) {
@@ -895,6 +1260,7 @@ export function createApp(customDb) {
   // GET /api/reports/trial-balance
   // Règle d'or : SUM directe par code de compte. Ne jamais comparer un code de compte à l'identifiant de l'entreprise.
   app.get('/api/reports/trial-balance', async (req, res) => {
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.company_id, 'advanced_reports')) return res.status(403).json({ error: 'Les rapports avancés doivent être autorisés par l’équipe plateforme.' });
     const { startDate, endDate, error } = reportPeriod(req.query);
     if (error) return res.status(400).json({ error });
     const rows = await getRows(db, `
@@ -965,6 +1331,7 @@ export function createApp(customDb) {
   // GET /api/reports/income-statement
   // Compte de résultat : Produits = classe 7 (credit - debit), Charges = classe 6 (debit - credit)
   app.get('/api/reports/income-statement', async (req, res) => {
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.company_id, 'advanced_reports')) return res.status(403).json({ error: 'Les rapports avancés doivent être autorisés par l’équipe plateforme.' });
     const { startDate, endDate, error } = reportPeriod(req.query);
     if (error) return res.status(400).json({ error });
     const rows = await getRows(db, `
@@ -1041,6 +1408,7 @@ export function createApp(customDb) {
   // Actif = classes 2, 3, 4 (comptes de type actif), 5
   // Passif = classes 1, 4 (comptes de type passif)
   app.get('/api/reports/balance-sheet', async (req, res) => {
+    if (!await hasPlatformFeature(req.auth.user_id, req.auth.company_id, 'annual_statements')) return res.status(403).json({ error: 'Le bilan annuel doit être autorisé par l’équipe plateforme.' });
     const { endDate, error } = reportPeriod({ end: req.query.as_of || req.query.end });
     if (error) return res.status(400).json({ error });
     const rows = await getRows(db, `
@@ -1112,6 +1480,10 @@ export function createApp(customDb) {
 
   // Export CSV des écritures en colonnes de correspondance importables dans Sage.
   app.get('/api/exports/sage', async (req, res) => {
+    const sageAccess = await getRow(db, `SELECT 1 FROM platform_feature_grants WHERE company_id=? AND feature_key='sage_export' AND enabled=TRUE
+      UNION SELECT 1 FROM platform_user_feature_grants WHERE user_id=? AND feature_key='sage_export' AND enabled=TRUE LIMIT 1`,
+    [req.auth.company_id, req.auth.user_id]);
+    if (!sageAccess) return res.status(403).json({ error: 'L’export Sage doit être autorisé par l’équipe plateforme.' });
     const { startDate, endDate, error } = reportPeriod(req.query);
     if (error) return res.status(400).json({ error });
     if (!startDate || !endDate) {

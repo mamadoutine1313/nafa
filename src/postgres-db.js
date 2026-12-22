@@ -69,6 +69,10 @@ export async function initSchema(db) {
       role TEXT NOT NULL, email TEXT, password_hash TEXT
     );
     ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active';
+    ALTER TABLE users DROP CONSTRAINT IF EXISTS users_account_status_check;
+    ALTER TABLE users ADD CONSTRAINT users_account_status_check CHECK (account_status IN ('active','suspended'));
     ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT;
     CREATE TABLE IF NOT EXISTS email_verification_tokens (
@@ -76,6 +80,12 @@ export async function initSchema(db) {
       expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS company_subscriptions (
       company_id TEXT PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,
       plan_code TEXT NOT NULL DEFAULT 'essai',
@@ -103,15 +113,62 @@ export async function initSchema(db) {
     ALTER TABLE commercial_payment_orders DROP CONSTRAINT IF EXISTS commercial_payment_orders_status_check;
     ALTER TABLE commercial_payment_orders ADD CONSTRAINT commercial_payment_orders_status_check
       CHECK (status IN ('pending','completed','canceled','failed','refunded'));
+    ALTER TABLE commercial_payment_orders DROP CONSTRAINT IF EXISTS commercial_payment_orders_plan_code_check;
+    ALTER TABLE commercial_payment_orders DROP CONSTRAINT IF EXISTS commercial_payment_orders_amount_fcfa_check;
+    ALTER TABLE commercial_payment_orders ADD CONSTRAINT commercial_payment_orders_amount_fcfa_check CHECK (amount_fcfa >= 0);
     CREATE TABLE IF NOT EXISTS platform_audit_log (
       id TEXT PRIMARY KEY, actor_email TEXT NOT NULL, company_id TEXT REFERENCES companies(id) ON DELETE SET NULL,
       action TEXT NOT NULL, details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS platform_plans (
+      plan_code TEXT PRIMARY KEY, label TEXT NOT NULL, amount_fcfa INTEGER NOT NULL DEFAULT 0 CHECK (amount_fcfa >= 0),
+      duration_days INTEGER NOT NULL CHECK (duration_days BETWEEN 1 AND 3660),
+      enabled BOOLEAN NOT NULL DEFAULT TRUE, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    INSERT INTO platform_plans (plan_code, label, amount_fcfa, duration_days) VALUES
+      ('essai', 'Essai gratuit', 0, 30), ('mensuel', 'Offre mensuelle', 5000, 30), ('annuel', 'Offre annuelle', 50000, 365)
+    ON CONFLICT (plan_code) DO NOTHING;
+    CREATE TABLE IF NOT EXISTS platform_plan_change_requests (
+      id TEXT PRIMARY KEY, company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      requested_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      requested_plan_code TEXT NOT NULL REFERENCES platform_plans(plan_code),
+      message TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+      reviewed_by_email TEXT, review_note TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      reviewed_at TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS idx_platform_plan_requests_status ON platform_plan_change_requests(status, created_at DESC);
+    CREATE TABLE IF NOT EXISTS platform_feature_grants (
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      feature_key TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      granted_by_email TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (company_id, feature_key)
+    );
+    CREATE TABLE IF NOT EXISTS platform_user_feature_grants (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      feature_key TEXT NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      granted_by_email TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, feature_key)
+    );
+    INSERT INTO platform_feature_grants (company_id, feature_key, enabled, granted_by_email)
+    SELECT c.id, f.feature_key, TRUE, 'system:default'
+    FROM companies c CROSS JOIN (VALUES ('advanced_reports'), ('sage_export'), ('ai_assistant'),
+      ('multi_company'), ('cabinet_access'), ('annual_statements')) AS f(feature_key)
+    ON CONFLICT (company_id, feature_key) DO NOTHING;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
     CREATE TABLE IF NOT EXISTS auth_sessions (
       token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS selected_company_id TEXT;
+    CREATE TABLE IF NOT EXISTS accountant_company_access (
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      accountant_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      granted_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      revoked_at TIMESTAMPTZ,
+      PRIMARY KEY (company_id, accountant_user_id)
     );
     CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
     CREATE TABLE IF NOT EXISTS accounts (
